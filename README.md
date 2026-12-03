@@ -3,8 +3,11 @@
 An MCP server that lets an AI agent work in the terminal tabs you **already have open** in
 [Termius](https://termius.com), with guard rails for letting several agents share one Termius.
 
-- The agent never sees passwords or private keys and never opens connections: you log in
-  through Termius as usual, the agent types into the tab.
+- The agent never sees passwords or private keys: you log in through Termius as usual, the agent
+  types into the tab. With `sudo=true` Termius types its own saved password for the host inside its
+  renderer, so even then the password never reaches this server.
+- Connections are only ever made to hosts already saved in Termius, never to an address the agent
+  chose.
 - Text is read from the xterm.js buffer (no screenshots, no OCR).
 - Every command the agent runs is visible in your terminal and in the agent conversation.
 
@@ -37,47 +40,57 @@ What that means in practice:
 - **Needs a debug port.** Termius must be started with `--remote-debugging-port`; see [SECURITY.md](SECURITY.md).
 - **Tied to Termius internals.** No public API is used, so an app update can break it.
 - **Not a general browser tool.** It refuses any page that is not Termius' own main window.
-- **Not a remote-shell tool.** It never opens connections; it uses tabs you have already logged in.
+- **Not a remote-shell tool.** It cannot dial an address of its own: it uses tabs you already
+  logged in, and `connect_host` opens only hosts saved in Termius, with Termius' own credentials.
 
 ## Features
 
 | Area | What you get |
 |---|---|
-| Read | `list_hosts`, `list_keychain` (names only, whitelisted fields), `list_terminal_sessions`, `read_terminal` (screen or full scrollback) |
-| Execute | `run_command` types one command, waits for the prompt to return, returns only that command's output (echo and prompt stripped) |
+| Read | `list_hosts`, `list_keychain` (names only, whitelisted fields), `list_terminal_sessions`, `read_terminal` (screen, full scrollback, or only what is new since your last read) |
+| Execute | `run_command` types one command, waits for the prompt to return, and returns that command's output and its exit code (echo, prompt and the command text stripped) |
+| Several hosts at once | `run_on_host` connects, claims, runs and releases by itself, over one host or a list of them, with per-host output and exit code, and optional repeat sampling |
+| Root | `sudo=true` on `run_command`, `run_on_host` and `run_script`: Termius types its own saved password for the host; this server neither reads nor returns it |
+| Files | `put_file` and `get_file` move a file without pasting it into a command line (base64 in chunks, md5 compared on both sides); `run_script` runs a multi-line script with no quoting to escape |
 | Low-level input | `send_text` (no Enter), `send_key` (enter, ctrl-c, ctrl-u, arrows, ...) |
-| Connect | `connect_host` gives the calling session a tab for a **saved** host: it reuses a tab of that host that **this session's** earlier `connect_host` opened (and nobody else has claimed), and opens a new tab of the current window otherwise. Tabs a human or another session opened are never reused implicitly. The tab is claimed for the session |
+| Connect | `connect_host` gives the calling session a tab for a **saved** host: it reuses a tab of that host that **this session's** earlier `connect_host` opened (and nobody else has claimed), and opens a new tab of the current window otherwise. Tabs a human or another session opened are never reused implicitly. The tab is claimed for the session, and a new one is probed for its OS, kernel, arch, shell and iproute2 version |
+| Diagnosing a failed connect | The tab's own text is classified: nothing answered, refused port, rejected credentials, host-key prompt waiting, name does not resolve. A tab that printed nothing is reported as packets dropped on the way out |
 | Multi-agent safety | `claim_terminal` / `release_terminal`; one input call per tab at a time; input refused when the tab list is incomplete (multiple windows) |
 | Output filtering | ANSI stripped, trailing whitespace trimmed, blank runs collapsed, output over 200 lines keeps head and tail with an omitted-lines marker |
 | Wide characters | Soft-wrapped rows are re-joined into logical lines; CJK and emoji are handled (verified with 130 wide characters across several rows) |
 | Background tabs | Tabs are located through Termius' terminal pool, so tabs that are not on screen can be read and typed into (verified by simulation; see SECURITY.md) |
 | Tool annotations | Read tools are marked read-only, `run_command` destructive, so a client can auto-approve only the safe ones |
 
-Not included: opening a local terminal or a new window, connecting to an address that is not a saved host, closing tabs, resizing, file transfer.
+Not included: opening a local terminal or a new window, connecting to an address that is not a saved host, closing tabs, resizing.
 
 ## Tools
 
 | Tool | Kind | Description |
 |---|---|---|
-| `list_hosts(query?)` | read | Saved hosts: label, `user@address:port`, group, auth type (`key`/`password`/`none`), jump-host count |
+| `list_hosts(query?)` | read | Saved hosts: label, `user@address:port`, group, auth type (`key`/`password`/`none`), jump-host count, and the OS Termius recorded if it has one. `query` filters by label, address or group |
 | `list_keychain()` | read | Identities (only whether a password exists), SSH key names, hardware key names, known-host key types |
 | `list_terminal_sessions()` | read | Open tabs: id prefix, name, protocol, address, connection state, `active`, `background`, claim owner |
-| `read_terminal(session?, lines=40, scrollback=false)` | read | Last `lines` lines of the screen, or the whole history (capped at 200 lines) |
-| `connect_host(host, dry_run=false, wait=30, new_tab=false)` | **execute** | For the saved host whose label equals `host` (case-insensitive): reuse a connected tab of that host that this session's previous `connect_host` opened and that is unclaimed or already yours, and claim it; otherwise open a new tab, wait up to `wait` s (max 120) for the connection and claim it. A tab held by another session is never taken and no duplicate is opened behind it (the call fails and names the holder). Several free tabs are ambiguous and fail. `new_tab=true` always opens a separate tab. `dry_run` opens and claims nothing and reports whether it would reuse or open |
+| `read_terminal(session?, lines=40, scrollback=false, new_only=false)` | read | Last `lines` lines of the screen, the whole history (capped at 200 lines), or only what appeared since this session's previous read of that tab |
+| `connect_host(host, dry_run=false, wait=30, new_tab=false, probe=true)` | **execute** | For the saved host whose label equals `host` (case-insensitive): reuse a connected tab of that host that this session's previous `connect_host` opened and that is unclaimed or already yours, and claim it; otherwise open a new tab, wait up to `wait` s (max 120) for the connection and claim it. A tab held by another session is never taken and no duplicate is opened behind it (the call fails and names the holder). Several free tabs are ambiguous and fail. `new_tab=true` always opens a separate tab. `dry_run` opens and claims nothing and reports whether it would reuse or open. A new tab is probed for `os`, `kernel`, `arch`, `shell` and iproute2 version unless `probe=false`; a tab that never connects is classified from its own text |
 | `claim_terminal(session)` | claim | Take exclusive input rights on a tab |
 | `release_terminal(session)` | claim | Give them up (only the owner can) |
 | `send_text(text, session)` | input | Type text without pressing Enter; rejects newlines |
 | `send_key(key, session)` | input | One control key from a fixed list |
-| `run_command(command, session, timeout=30)` | **execute** | One command (no newlines), `timeout` 1-600 s |
+| `run_command(command, session, timeout=30, sudo=false)` | **execute** | One command (no newlines), `timeout` 1-600 s. Returns the output and `exit=N`; the command text is not echoed back. `sudo=true` runs it as root, with Termius typing its own saved password |
+| `run_on_host(hosts, command, timeout=60, sudo=false, repeat=1, interval=0, keep=false)` | **execute** | One command on one host or a list of up to 20, in a single call: connect (or reuse), claim, run, release. Per-host output and `exit=N`; a host that fails is reported and the rest still run. `repeat`/`interval` sample N times, round 1 across every host, then wait `interval` s. `keep=true` leaves the tabs claimed |
+| `run_script(script \| local_path, host \| session, args, interpreter, timeout=120, sudo=false, keep=false)` | **execute** | Uploads a multi-line script to a temp file, runs it, removes it, returns output and `exit=N`. A `#!` line is honoured, otherwise `sh`, or `interpreter` names one |
+| `put_file(remote_path, content \| local_path, host \| session, mode?, timeout=60, keep=false)` | **execute** | Writes a file on the host: base64'd here, typed in 1024-character chunks, decoded there, md5 compared on both sides. `mode` chmods it afterwards |
+| `get_file(remote_path, host \| session, max_bytes=65536, timeout=60, inline=false, keep=false)` | **execute** | Copies a file to this machine (`TERMIUS_FILE_DIR`, 0600) and returns its path, size and md5; `inline=true` also returns small text. Anything over `max_bytes` is refused |
 
 `session` accepts an id prefix, a tab name (host label; `Local Terminal` for local tabs) or an
 address, case-insensitively. Several matches are rejected with the candidates listed. With exactly
 one open tab it may be omitted; with several, read tools fall back to the active tab but **input
 tools and claims always require it**.
 
-`run_command` returns a status line when the command has not finished by `timeout`
-(`timeout`) or looks like it is waiting for input (`waiting-for-input`, e.g. a password prompt);
-follow up with `read_terminal` and `send_key`.
+`run_command` reports the exit code as `exit=N`. When the command has not finished by `timeout`
+(`timeout`) or looks like it is waiting for input (`waiting-for-input`, e.g. a password prompt it
+did not create), there is no exit code yet and it returns `exit=?` with that status; follow up with
+`read_terminal` and `send_key`.
 
 ## Input safety model
 
@@ -98,6 +111,22 @@ call and **nothing is typed**.
    The same cursor check decides when a command has finished.
 6. **Echo check** (`run_command` only). The command is typed first and sent with Enter only
    after the echo has stopped changing; if it never settles, the line is cleared (ctrl-u) and nothing runs.
+
+### sudo
+
+`sudo=true` wraps the command as `sudo -p <marker> -- sh -c '<command>'`, where the marker is
+random and belongs to that one call. When it appears on screen, the server asks the bridge to type
+the password Termius has saved for that host, inside the renderer; the password is not read here
+and is not part of any return value.
+
+- Only a prompt carrying this call's own marker is answered. A program's own `Password:` is left
+  alone, so a command that asks for a secret of its own cannot harvest the host password.
+- A rejected password is not typed again: the line is interrupted with ctrl-c and the call fails.
+  Repeating it would spend login attempts on a password that is already known to be wrong.
+- A host with no saved password is interrupted and reported, rather than left waiting at a prompt
+  no one will answer.
+- The command still runs through one `sh -c`, so the quoting rules are the same as without sudo.
+  For anything longer than one line, use `run_script(sudo=true)`.
 
 ### Claims
 
@@ -165,7 +194,8 @@ host, identity, SSH key, hardware key and known-host records do not appear in an
    ```
 
    Auto-approve only the read tools. Leave `connect_host`, `claim_terminal`, `release_terminal`,
-   `send_text`, `send_key` and `run_command` on manual approval so a human sees each command before it runs.
+   `send_text`, `send_key`, `run_command`, `run_on_host`, `run_script`, `put_file` and `get_file`
+   on manual approval so a human sees each command before it runs.
 
 3. Open the tabs you want the agent to use in Termius. Prefer a tab of its own over one you are typing in.
 
@@ -175,6 +205,7 @@ host, identity, SSH key, hardware key and known-host records do not appear in an
 |---|---|---|
 | `TERMIUS_CDP_PORT` | `9222` | Debug port |
 | `TERMIUS_LOCK_DIR` | `/tmp/termius-mcp-locks-<uid>` | Claim and lock files; keep it identical for all agent sessions |
+| `TERMIUS_FILE_DIR` | `/tmp/termius-mcp-files-<uid>` | Where `get_file` writes downloads (directory 0700, files 0600) |
 | `TERMIUS_LOCK_WAIT` | `5` | Seconds to wait for the per-tab call lock |
 | `TERMIUS_SETTLE` | `0.3` | Seconds the screen must stay unchanged before `run_command` types |
 | `TERMIUS_CLAIM_IDLE` | `900` | Seconds without an input call before a claim expires |
@@ -198,10 +229,13 @@ uv run --script tests/smoke_live.py "Local Terminal"
 |---|---|
 | `tests/test_filters.py` | ANSI stripping, blank-run collapsing, head/tail capping, prompt and cursor-position detection, key table |
 | `tests/test_claims_and_locks.py` | Claim ownership, dead owner, idle expiry, corrupt claim file, cross-process lock, lock released on crash, lock directory permissions |
-| `tests/test_tools.py` | Every input tool refused without a claim and nothing typed; target resolution; `run_command` against a running, half-typed, progress-line or still-drawing tab, and a stalled progress line not mistaken for completion; claim not stolen when a command outlives its claim |
-| `tests/test_connect.py` | `connect_host`: reuses a tab this session opened itself (registry), never a human-opened tab, another session's tab or one claimed elsewhere, `list_terminal_sessions` shows who opened a tab, `new_tab` always opens, opens and claims only the new tab, unknown/duplicate labels and allow-list refused before anything opens, dry run opens nothing, several windows refused, no-new-tab / ambiguous tabs not claimed, a tab opened earlier by a human never taken |
+| `tests/test_tools.py` | Every input tool refused without a claim and nothing typed; target resolution and the capped wrong-id hint; `run_command` returning the exit code without the command text, against a running, half-typed, progress-line or still-drawing tab, and a stalled progress line not mistaken for completion; sudo answering only its own marker, not retrying a rejected password, and interrupting a host with no saved password; claim not stolen when a command outlives its claim |
+| `tests/test_connect.py` | `connect_host`: reuses a tab this session opened itself (registry), never a human-opened tab, another session's tab or one claimed elsewhere, `list_terminal_sessions` shows who opened a tab, `new_tab` always opens, opens and claims only the new tab, unknown/duplicate labels and allow-list refused before anything opens, dry run opens nothing, several windows refused, no-new-tab / ambiguous tabs not claimed, a tab opened earlier by a human never taken; the host probe across four shells and three release files; a failed connect classified per layer, and an empty tab read as dropped packets rather than sent to `read_terminal` |
+| `tests/test_run_on_host.py` | One call covering several hosts in order and never in parallel, one host failing without stopping the rest, tabs reused on a second round, `repeat`/`interval` rounds and their single sleep, `keep` leaving claims in place |
+| `tests/test_files.py` | `put_file` / `get_file` / `run_script` against a tab whose commands really run through `/bin/sh`: a payload with quotes, `$VAR`, backticks, CJK and emoji returned byte for byte, md5 compared on both sides with a `command -v md5sum` branch, a truncated download and invalid base64 refused, the script's own text not echoed back |
+| `tests/test_hygiene.py` | Markers written 0600 by an atomic write, markers of vanished tabs swept, a `.lock` someone still holds never deleted, `claims.mutex` and `connect.lock` untouched |
 | `tests/test_multi_window.py` | Window counting and selection, input/claims refused with several windows, partial-view warning on reads |
-| `tests/bridge.test.js` | No secrets in `hosts`/`keychain`/`sessions`; pool lookup for unmounted tabs; no cross-tab delivery; wide-character row joining; cursor-position text for prompt detection; `connectHost` resolves a unique saved host, never opens a new window, never returns host data |
+| `tests/bridge.test.js` | No secrets in `hosts`/`keychain`/`sessions`; pool lookup for unmounted tabs; no cross-tab delivery; wide-character row joining; cursor-position text for prompt detection; `connectHost` resolves a unique saved host, never opens a new window, never returns host data; `typeHostPassword` types the vault password into the tab and returns neither the password nor its length, and reports a host that has none |
 | `tests/smoke_live.py` | End-to-end on a real local tab (12 checks, including a running progress line) |
 
 Known limits that tests cannot remove (a REPL parked at `> ` looks like a prompt) are listed in

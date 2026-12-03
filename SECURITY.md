@@ -17,6 +17,9 @@ This is a larger exposure than anything the agent itself can do.
 | Threat | Protection |
 |---|---|
 | Agent reads credentials | Bridge returns whitelisted fields only; tested with planted secrets |
+| Agent reads the host's password through `sudo=true` | Termius types it inside its own renderer; the bridge returns neither the password nor its length, and the server never holds it |
+| A command harvesting that password with a prompt of its own | Only a prompt carrying this call's random marker is answered; a program's own `Password:` is left alone |
+| A wrong password retried until the account locks out | Typed once; the line is interrupted with ctrl-c and the call fails |
 | Agent opens connections of its own | No such tool; it can only use tabs you opened and logged in |
 | Two agents typing into one tab at the same instant | Per-tab cross-process lock; second caller refused |
 | Another agent inserting a command between yours (`cd` then `rm`) | Exclusive claims; input refused unless the calling session owns the tab |
@@ -60,6 +63,20 @@ This is a larger exposure than anything the agent itself can do.
   to answer nothing. Keep the tool on manual approval, and set `TERMIUS_CONNECT_ALLOW` to the labels an agent may open. The new tab
   is found by diffing the tab list under a cross-process lock; if zero or several tabs match the
   host label it claims nothing.
+- **`sudo=true` means root.** Which commands may run as root is not restricted here: that is the
+  host's `sudoers` policy and your approval of the call. The protections above are about the
+  password, not about what root then does. Keep the execute tools on manual approval.
+- **`connect_host` types a command of its own.** Before returning a newly opened tab it runs one
+  read-only probe line (`/etc/os-release`, `/etc/redhat-release`, `uname`, `$SHELL`, `ss -V`) to report
+  the OS and userland. It is the only command this server sends that a caller did not ask for.
+  `probe=false` skips it.
+- **File transfer goes through the terminal.** `put_file` and `run_script` type the payload as
+  base64 into the shell, and `get_file` reads it back the same way, so the contents pass through
+  the tab: they land in the scrollback, and in Termius' own session log if it is on. Moving a
+  secret this way leaves it there. The path is not restricted either, and with `sudo=true` a write
+  can land anywhere on the host. `run_script`'s temp file is created 0700 under `/tmp` and removed
+  afterwards; `get_file` writes into `TERMIUS_FILE_DIR` (directory 0700, files 0600) on this
+  machine, where it stays until you delete it.
 - **Termius internals.** `bridge.js` depends on Termius' React and xterm structure; an update can
   break it. Breakage shows up as errors (`terminal not found`, `Termius state store not found`),
   not as typing into the wrong place, because input is addressed by session id and verified
