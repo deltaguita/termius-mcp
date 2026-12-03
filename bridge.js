@@ -309,6 +309,41 @@
       return { address: want, fingerprint: prompts[0].fingerprint, pressed: label };
     },
 
+    // Type this session's host password into its own terminal, for a sudo prompt the
+    // server put there. The password is read and typed HERE, inside the renderer: it is
+    // not in the return value, so it never crosses the CDP wire, never reaches the MCP
+    // process and cannot reach the model. Same secret Termius already types to log in.
+    typeHostPassword(id) {
+      const sess = (state().terminal.all || {})[id];
+      if (!sess) throw new Error('no such session');
+      const host = sess.host;
+      if (!host) throw new Error('this tab has no saved host (local tab?), so there is no saved password');
+      // The session's host copy may be a plain redux object without the config getters;
+      // fall back to the Hosts entity, matched on local_id, then on label + address.
+      const cands = [host];
+      try {
+        const same = state().entities.hosts.filter(h =>
+          (host.local_id && h.local_id === host.local_id)
+          || (String(h.label || '') === String(host.label || '')
+              && String(h.address || '') === String(host.address || '')));
+        for (const h of same) cands.push(h);
+      } catch (e) {}
+      let ident = null;
+      for (const c of cands) {
+        const i = identityOf(c && c.ssh_config);
+        if (i && i.password) { ident = i; break; }
+        if (i && !ident) ident = i;
+      }
+      if (!ident) throw new Error('no identity is attached to this host in Termius');
+      if (!ident.password) throw new Error('Termius has no password saved for identity '
+        + JSON.stringify(ident.label || ident.username || null) + ' (key-only login?)');
+      const a = api(id);
+      if (!a) throw new Error('terminal not found in Termius (neither mediator pool nor DOM) — switch to its tab once');
+      a.terminal.input(ident.password + '\r');
+      // Deliberately no password, and no length, in the result.
+      return { typed: true, identity: ident.label || null };
+    },
+
     input(id, data) {
       const a = api(id);
       if (!a) throw new Error('terminal not found in Termius (neither mediator pool nor DOM) — switch to its tab once');

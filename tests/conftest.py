@@ -2,6 +2,8 @@
 the CDP bridge so the tools can be exercised without Termius running."""
 import asyncio
 import os
+import shlex
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -19,7 +21,11 @@ def run(coro):
 class FakeTerm:
     """One terminal tab. `input()` mimics a shell: typed text lands on the prompt
     line, "\\r" runs it. `busy=True` models a foreground command that has not
-    returned (the cursor line is empty, no prompt)."""
+    returned (the cursor line is empty, no prompt).
+
+    It models the two things the server adds to every command line: the exit-code
+    suffix (`outputs` is keyed by the bare command, `rcs` gives it a code) and sudo
+    (`sudo="ok"` prompts once and then runs, `sudo="bad"` keeps re-prompting)."""
 
     def __init__(self, tab_id, name="Local Terminal", protocol="local", prompt="me@box %"):
         self.id, self.name, self.protocol, self.prompt = tab_id, name, protocol, prompt
@@ -27,7 +33,12 @@ class FakeTerm:
         self.busy = False
         self.on_read = None
         self.sent = []                     # every chunk written via input()
-        self.outputs = {}                  # command -> output lines
+        self.outputs = {}                  # bare command -> output lines
+        self.rcs = {}                      # bare command -> exit code (default 0)
+        self.ran = []                      # bare commands that actually executed
+        self.sudo = None                   # None = sudo needs no password
+        self.sudo_mark = None              # prompt currently on screen, if any
+        self.pending = None                # (command, rc_wanted) waiting for a password
 
     @property
     def cursor_row(self):
@@ -36,13 +47,67 @@ class FakeTerm:
     def input(self, data):
         self.sent.append(data)
         if data == "\r":
-            cmd = self.lines[-1][len(self.prompt) + 1:]
-            self.lines += self.outputs.get(cmd, [])
-            self.lines.append(self.prompt + " ")
+            self._submit(self.lines[-1][len(self.prompt) + 1:])
         elif data == "\x15":
             self.lines[-1] = self.prompt + " "
+        elif data == "\x03":
+            self.pending, self.sudo_mark = None, None
+            self.lines.append("^C")
+            self.lines.append(self.prompt + " ")
         else:
             self.lines[-1] += data
+
+    def _submit(self, typed):
+        rc_wanted = typed.endswith(server.RC_SUFFIX)
+        cmd = typed[:-len(server.RC_SUFFIX)] if rc_wanted else typed
+        mark, inner = _split_sudo(cmd)
+        if mark and self.sudo:                      # root needs a password first
+            self.sudo_mark, self.pending = mark, (inner, rc_wanted)
+            self.lines.append(mark)                 # sudo prints it with no newline
+            return
+        self._execute(inner if mark else cmd, rc_wanted)
+
+    def _execute(self, cmd, rc_wanted):
+        self.ran.append(cmd)
+        self.lines += self.outputs.get(cmd, [])
+        if rc_wanted:
+            self.lines += ["", f"{server.RC_MARK}={self.rcs.get(cmd, 0)}"]
+        self.lines.append(self.prompt + " ")
+
+    def answer_password(self):
+        """What the bridge does inside Termius: type the saved password + Enter."""
+        if self.sudo == "bad":
+            self.lines += ["Sorry, try again.", self.sudo_mark]
+            return
+        cmd, rc_wanted = self.pending
+        self.pending, self.sudo_mark = None, None
+        self._execute(cmd, rc_wanted)
+
+
+class ShellTerm(FakeTerm):
+    """A tab whose commands REALLY run, through /bin/sh on this machine. The "remote
+    host" is the local machine, so the exact command strings the server types (base64
+    decode spellings, md5 fallbacks, wc -c, redirections) are exercised against a real
+    shell instead of a model of one."""
+
+    def _execute(self, cmd, rc_wanted):
+        self.ran.append(cmd)
+        r = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True)
+        self.lines += (r.stdout + r.stderr).splitlines()
+        if rc_wanted:
+            self.lines += ["", f"{server.RC_MARK}={r.returncode}"]
+        self.lines.append(self.prompt + " ")
+
+
+def _split_sudo(cmd):
+    """(prompt marker, inner command) for a line this server wrapped in sudo."""
+    try:
+        t = shlex.split(cmd)
+    except ValueError:
+        return None, None
+    if len(t) >= 7 and t[0] == "sudo" and t[1] == "-p" and t[3:6] == ["--", "sh", "-c"]:
+        return t[2], t[6]
+    return None, None
 
 
 class FakeBridge:
@@ -88,6 +153,14 @@ class FakeBridge:
     def _input(self, tid, data):
         self.terms[tid].input(data)
         return True
+
+    def _typeHostPassword(self, tid):
+        """Stands in for the bridge: types the vault password inside the renderer and
+        returns no secret. `no_password` models a key-only host."""
+        if getattr(self, "no_password", False):
+            raise RuntimeError("Termius has no password saved for identity 'sre-wells'")
+        self.terms[tid].answer_password()
+        return {"typed": True, "identity": "sre-wells"}
 
 
 @pytest.fixture
