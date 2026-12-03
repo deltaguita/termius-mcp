@@ -1,4 +1,8 @@
 """connect_host: opens a saved host in a new tab, claims it, and fails closed."""
+import os
+import shutil
+import subprocess
+
 import pytest
 
 import server
@@ -8,9 +12,14 @@ from conftest import FakeBridge, FakeTerm, run
 class ConnectBridge(FakeBridge):
     """FakeBridge plus a Hosts list: connecting a saved host adds a tab."""
 
-    def __init__(self, terms, hosts, windows=1, delay_reads=0, connects=True, extra_tabs=0, prompt=None):
+    def __init__(self, terms, hosts, windows=1, delay_reads=0, connects=True, extra_tabs=0,
+                 prompt=None, probe_out=None, term_outputs=None):
         super().__init__(terms, windows)
         self.prompt = prompt                    # address with a pending host-key prompt, or None
+        self.probe_out = probe_out              # what the probe command prints on a new tab
+        self.term_outputs = term_outputs or {}  # command -> output, on every new tab
+        self.banner = []                        # text already on a new tab (ssh's own errors)
+        self.sudo_mode = None                   # sudo state given to every new tab
         self.answered = []
         self.hosts = hosts
         self.connect_calls = []
@@ -50,6 +59,11 @@ class ConnectBridge(FakeBridge):
                 for i in range(self.extra_tabs or 1):
                     t = FakeTerm(f"cccc{len(self.terms):04d}-0000-0000-0000-00000000000{i}",
                                  name=h["label"], protocol="ssh", prompt="u@h $")
+                    if self.probe_out is not None:
+                        t.outputs[server.PROBE_CMD] = list(self.probe_out)
+                    t.outputs.update(self.term_outputs)
+                    t.sudo = self.sudo_mode
+                    t.lines[:0] = list(self.banner)
                     self.terms[t.id] = t
                     self._pending[t.id] = {"label": h["label"], "address": h["address"], "reads": 0}
         return {"label": h["label"], "address": h["address"], "dry_run": bool(dry_run)}
@@ -128,8 +142,50 @@ def test_several_windows_refuse_to_open(monkeypatch, lockdir):
 def test_tab_that_never_connects_is_claimed_but_reported(cb, monkeypatch):
     cb.delay_reads = 10 ** 6
     out = run(server.connect_host("web-1", wait=1))
-    assert "NOT connected" in out and "do not guess" in out
+    assert "NOT connected" in out
     assert server._mine(server._read_claim(new_tab(cb).id))
+
+
+def test_only_an_unreadable_tab_sends_the_caller_to_read_terminal(cb, monkeypatch):
+    """When the tab cannot be read at all there is no evidence to classify, and guessing
+    one would be worse than saying so."""
+    cb.delay_reads = 10 ** 6
+
+    def unreadable(*a):
+        raise RuntimeError("renderer went away")
+    monkeypatch.setattr(cb, "_read", unreadable)
+    out = run(server.connect_host("web-1", wait=1))
+    assert "do not guess" in out and "nothing was printed" not in out
+
+
+@pytest.mark.parametrize("said, expect", [
+    ("ssh: connect to host 10.0.0.1 port 22: Operation timed out",
+     "nothing answered: VPN down"),
+    ("sre-wells@10.0.0.1: Permission denied (publickey,password).",
+     "refused the credentials, so the network path is fine"),
+    ("ssh: connect to host 10.0.0.1 port 22: Connection refused",
+     "refused the SSH port"),
+    ("ssh: Could not resolve hostname ad-9: nodename nor servname provided",
+     "did not resolve"),
+])
+def test_a_failed_connect_says_which_layer_failed(cb, said, expect):
+    """The difference between a dropped VPN and a refused password is already on the
+    screen; reporting only DISCONNECTED makes the caller go and find it."""
+    cb.delay_reads = 10 ** 6
+    cb.banner = [said]                          # what ssh writes into the tab
+    out = run(server.connect_host("web-1", wait=1))
+    assert expect in out and said[:40] in out
+
+
+def test_a_tab_that_printed_nothing_is_read_as_packets_being_dropped(cb):
+    """The live case: with no route to the host, Termius leaves the tab empty and ssh's
+    own "Operation timed out" never arrives. Sending the caller to read_terminal buys a
+    blank screen, so the silence has to be read here, and named with the address."""
+    cb.delay_reads = 10 ** 6
+    out = run(server.connect_host("web-1", wait=1))
+    assert "nothing was printed at all from 10.0.0.1" in out
+    assert "no route to the host" in out and "Check this machine's route" in out
+    assert "do not guess" not in out and "Terminal says" not in out
 
 
 def test_no_new_tab_means_nothing_is_claimed(cb):
@@ -323,6 +379,113 @@ def test_a_tab_opened_by_another_session_is_listed_with_that_session(cb, monkeyp
         m.setattr(server, "OWNER", dict(server.OWNER, token="x", session="runtime-other"))
         server._mark_opened(t.id)
     assert "opened by agent: session runtime-other" in run(server.list_terminal_sessions())
+
+
+# ---- host probe --------------------------------------------------------------
+
+PROBE_LINE = ("kcprobe os=Debian GNU/Linux 9 (stretch)|kernel=4.9.0-19-amd64|arch=x86_64"
+              "|shell=bash|iproute2=ss utility, iproute2-ss170501")
+
+
+@pytest.fixture
+def prb(monkeypatch, lockdir):
+    b = ConnectBridge([FakeTerm("aaaa1111-0000-0000-0000-000000000001")], HOSTS,
+                      probe_out=[PROBE_LINE])
+    monkeypatch.setattr(server, "Page", lambda: b)
+    monkeypatch.setattr(server.asyncio, "sleep", _fast_sleep)
+    monkeypatch.delenv("TERMIUS_CONNECT_ALLOW", raising=False)
+    return b
+
+
+def test_probe_reports_what_userland_is_there(prb):
+    out = run(server.connect_host("web-1"))
+    assert "os=Debian GNU/Linux 9 (stretch)" in out
+    assert "kernel=4.9.0-19-amd64" in out and "arch=x86_64" in out
+    assert "iproute2=ss utility, iproute2-ss170501" in out    # the point: pre-4.x, no `ss -H`
+    assert "connected" in out and "found nothing" not in out
+
+
+def test_probe_can_be_switched_off_and_then_types_nothing(prb):
+    out = run(server.connect_host("web-1", probe=False))
+    assert "connected" in out and "os=" not in out
+    assert new_tab(prb).sent == []
+
+
+def test_probe_with_no_answer_still_reports_a_working_connect(cb):
+    cb.probe_out = []                                   # command runs, prints nothing
+    out = run(server.connect_host("web-1"))
+    assert "connected" in out and "found nothing" in out
+    assert server._mine(server._read_claim(new_tab(cb).id))
+
+
+def test_a_probe_that_blows_up_never_fails_the_connect(prb, monkeypatch):
+    async def boom(*a, **kw):
+        raise RuntimeError("cursor is not at a shell prompt")
+    monkeypatch.setattr(server, "_run_locked", boom)
+    out = run(server.connect_host("web-1"))
+    assert "connected" in out and "cursor is not at a shell prompt" in out
+    assert server._mine(server._read_claim(new_tab(prb).id))
+
+
+def test_a_tab_that_never_connected_is_not_probed(prb):
+    prb.delay_reads = 10 ** 6
+    out = run(server.connect_host("web-1", wait=1))
+    assert "NOT connected" in out and "os=" not in out
+    assert new_tab(prb).sent == []
+    # and it says so by staying quiet: no probe error stacked on top of "NOT connected",
+    # which would read as a second, unrelated failure
+    assert "host probe" not in out
+
+
+def test_a_reused_tab_is_not_probed_again(cb):
+    t = _web_tab(cb, "dddd0001-0000-0000-0000-000000000001")
+    _mark_host(cb, t)
+    out = run(server.connect_host("web-1"))
+    assert "reused existing tab" in out and t.sent == []
+
+
+def test_the_echoed_command_is_never_read_as_the_answer():
+    echo = f"$ {server.PROBE_CMD}"
+    assert server._parse_probe([echo]) is None
+    assert server._parse_probe([echo, PROBE_LINE])["arch"] == "x86_64"
+
+
+def test_probe_fields_that_came_back_empty_are_dropped():
+    facts = server._parse_probe(["kcprobe os=Ubuntu 22.04|kernel=|arch=aarch64|"
+                                 "shell=zsh|iproute2=-"])
+    assert facts == {"os": "Ubuntu 22.04", "arch": "aarch64", "shell": "zsh"}
+
+
+def test_probe_command_is_a_single_line_subshell():
+    # run_command refuses newlines, and the probe goes through the same typing path
+    assert "\n" not in server.PROBE_CMD and "\r" not in server.PROBE_CMD
+    # sourcing os-release must not leave PRETTY_NAME etc. in the human's shell
+    assert server.PROBE_CMD.startswith("(") and server.PROBE_CMD.endswith(")")
+
+
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash", "/bin/zsh"])
+def test_probe_runs_in_a_real_shell_with_no_os_release(shell, tmp_path):
+    """The hosts that need the probe most are the ones without /etc/os-release, and a
+    `.` that cannot find its file EXITS a POSIX shell -- so run the real string in a
+    real shell with both release files missing and require an answer anyway."""
+    if not os.access(shell, os.X_OK):
+        pytest.skip(f"{shell} not present")
+    cmd = (server.PROBE_CMD
+           .replace("/etc/os-release", str(tmp_path / "absent"))
+           .replace("/etc/redhat-release", str(tmp_path / "absent-too")))
+    r = subprocess.run([shell, "-c", cmd], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    facts = server._parse_probe(r.stdout.splitlines())
+    assert facts and facts["os"] and facts["kernel"] and facts["arch"]
+    assert "|" not in facts["os"]           # no field ran into the next one
+    if not shutil.which("ss"):
+        # "iproute2 is absent" is itself the answer (use netstat), so it must come back
+        # as a value. zsh prints a lone "-" as an empty line, which would lose it.
+        assert facts.get("iproute2") == "none", facts
+    # the caller's shell is left clean
+    leak = subprocess.run([shell, "-c", f"{cmd} >/dev/null; echo \"[${{PRETTY_NAME-unset}}]\""],
+                          capture_output=True, text=True)
+    assert leak.stdout.strip() == "[unset]"
 
 
 def test_a_tab_another_session_opened_is_not_reused(cb, monkeypatch):

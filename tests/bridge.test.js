@@ -317,3 +317,77 @@ test('answerHostKey with only the other prompt present answers just that one', (
   assert.deepEqual(a.pressed, []);
   assert.deepEqual(b.pressed, ['Add and continue']);
 });
+
+// ---- typeHostPassword: types the secret, never returns it --------------------
+const PW_HOST = { local_id: 'h1', label: 'web-1', address: '10.0.0.5',
+  ssh_config: { identity: { label: 'sre-wells', username: 'sre-wells', password: 'VAULT-SECRET' } } };
+
+test('typeHostPassword types the saved password into the tab and returns no secret', () => {
+  const t = fakeTerminal([text('[sudo] kcsudo-abc:')]);
+  const kc = load({ terminals: { a: t }, sessions: [SESSION('a', { host: PW_HOST })],
+    state: { entities: { hosts: [PW_HOST] } } });
+  const out = kc.typeHostPassword('a');
+  assert.deepEqual(t.inputs, ['VAULT-SECRET\r']);           // typed inside the renderer
+  assert.ok(!JSON.stringify(out).includes('VAULT-SECRET')); // not in the result
+  assert.equal(out.identity, 'sre-wells');
+  assert.ok(!('chars' in out) && !('length' in out));       // not even its length
+});
+
+test('typeHostPassword falls back to the Hosts entity when the session copy has no config', () => {
+  const t = fakeTerminal([text('kcsudo-abc:')]);
+  const bare = { local_id: 'h1', label: 'web-1', address: '10.0.0.5' };
+  const kc = load({ terminals: { a: t }, sessions: [SESSION('a', { host: bare })],
+    state: { entities: { hosts: [PW_HOST] } } });
+  kc.typeHostPassword('a');
+  assert.deepEqual(t.inputs, ['VAULT-SECRET\r']);
+});
+
+test('typeHostPassword refuses a key-only host instead of typing something wrong', () => {
+  const keyOnly = { local_id: 'h2', label: 'k-1', address: '10.0.0.6',
+    ssh_config: { identity: { label: 'keyguy', ssh_key: { label: 'k1' } } } };
+  const t = fakeTerminal([text('kcsudo-abc:')]);
+  const kc = load({ terminals: { a: t }, sessions: [SESSION('a', { host: keyOnly })],
+    state: { entities: { hosts: [keyOnly] } } });
+  assert.throws(() => kc.typeHostPassword('a'), /no password saved/);
+  assert.deepEqual(t.inputs, []);
+});
+
+test('typeHostPassword never takes the password of a twin host record', () => {
+  // Two saved hosts, same label and address, different records: one logs in with a key,
+  // the other is a root account with a password. The key-only tab must get neither.
+  const keyOnly = { local_id: 'h3', label: 'db', address: '10.0.0.9',
+    ssh_config: { identity: { label: 'deploy', ssh_key: { label: 'k1' } } } };
+  const twin = { local_id: 'h4', label: 'db', address: '10.0.0.9',
+    ssh_config: { identity: { label: 'root-admin', password: 'ROOT-SECRET' } } };
+  const t = fakeTerminal([text('kcsudo-abc')]);
+  const kc = load({ terminals: { a: t }, sessions: [SESSION('a', { host: keyOnly })],
+    state: { entities: { hosts: [keyOnly, twin] } } });
+  assert.throws(() => kc.typeHostPassword('a'), /no password saved/);
+  assert.deepEqual(t.inputs, []);
+});
+
+test('typeHostPassword will not borrow an identity from a twin host record', () => {
+  // The dangerous shape of the fallback: the session's own copy carries no ssh_config at
+  // all, and a different saved host happens to share its label and address. Matching on
+  // anything but local_id hands this tab the other host's root password.
+  const bare = { local_id: 'h5', label: 'db', address: '10.0.0.9' };
+  const twin = { local_id: 'h6', label: 'db', address: '10.0.0.9',
+    ssh_config: { identity: { label: 'root-admin', password: 'ROOT-SECRET' } } };
+  const t = fakeTerminal([text('kcsudo-abc')]);
+  const kc = load({ terminals: { a: t }, sessions: [SESSION('a', { host: bare })],
+    state: { entities: { hosts: [bare, twin] } } });
+  assert.throws(() => kc.typeHostPassword('a'), /no identity/);
+  assert.deepEqual(t.inputs, []);
+});
+
+test('typeHostPassword refuses a local tab with no saved host', () => {
+  const t = fakeTerminal([text('$ ')]);
+  const kc = load({ terminals: { a: t }, sessions: [SESSION('a')] });
+  assert.throws(() => kc.typeHostPassword('a'), /no saved host/);
+  assert.deepEqual(t.inputs, []);
+});
+
+test('typeHostPassword refuses an unknown session', () => {
+  const kc = load({ terminals: {}, sessions: [] });
+  assert.throws(() => kc.typeHostPassword('zz'), /no such session/);
+});

@@ -21,7 +21,10 @@ import fcntl
 import hashlib
 import json
 import os
+import base64
+import binascii
 import re
+import shlex
 import time
 import urllib.request
 import uuid
@@ -43,8 +46,21 @@ PROMPT_TAIL = re.compile(r"[$#%>❯]\s*$")
 PROMPT_OMZ = re.compile(r"^➜ +\S+( git:\([^)]*\))?( ✗)?$")
 
 
+# zsh names its continuation prompt after what it is waiting for ("quote> ", "heredoc> ").
+# Each one ends in "> " and would otherwise read as an idle shell.
+PROMPT_PS2 = re.compile(r"^(quote|dquote|bquote|heredoc(\s+\S+)?|pipe|cmdand|cmdor|cursh"
+                        r"|array|math|subst|else|then|do|if|while|for|case|select|repeat"
+                        r"|until|func|brace|continue)>\s*$")
+
+
 def _is_prompt(line: str) -> bool:
-    return bool(line) and bool(PROMPT_TAIL.search(line) or PROMPT_OMZ.match(line))
+    # A line that is nothing but ">"s is bash's and sh's continuation prompt. A real PS1
+    # carries something of its own (a user, a host, a path), so this costs nothing and
+    # keeps the next command out of an unfinished one.
+    stripped = line.strip() if line else ""
+    if not line or re.fullmatch(r">+", stripped) or PROMPT_PS2.match(stripped):
+        return False
+    return bool(PROMPT_TAIL.search(line) or PROMPT_OMZ.match(line))
 
 
 def _at_prompt(read: dict) -> bool:
@@ -56,6 +72,7 @@ def _at_prompt(read: dict) -> bool:
     return (_is_prompt(line) and before.endswith(" ")
             and bool(before.strip()) and line.endswith(before.rstrip()))
 MAX_LINES = 200
+HINT_TABS = 8
 
 KEYS = {
     "enter": "\r", "tab": "\t", "esc": "\x1b", "backspace": "\x7f",
@@ -71,7 +88,50 @@ EXEC = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=T
 CLAIM = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True,
                         openWorldHint=False)
 
-mcp = FastMCP("termius")
+# The policy every tool shares lives here, not repeated in each tool description: a
+# description long enough to bury "it already claimed the tab for you" costs a reader
+# who then calls claim_terminal for nothing.
+INSTRUCTIONS = """\
+Drives an already-open Termius app over its debug port. Termius holds the credentials;
+this server never reads or returns one.
+
+Reaching a host
+- run_on_host is the one-call path: it connects (or reuses a tab), claims, runs and
+  releases, for one host or several. Prefer it over connect_host + claim_terminal +
+  run_command + release_terminal.
+- connect_host ALREADY CLAIMS the tab it gives you. claim_terminal is only for adopting
+  a tab a human or another session opened.
+- Only saved hosts, by their exact label; no free-form address, and no second window
+  (tabs in another main window are invisible to this server).
+
+Tabs and claims
+- A tab this session opened and nobody else holds is reused; a tab a human or another
+  session opened is never taken implicitly, and one claimed by another session is never
+  taken at all. Hosts are worked one at a time, so a command cannot land in the wrong tab.
+- A claim ends with release_terminal, when this process exits, or after 15 idle minutes.
+- Tab ids change when Termius reconnects a host; list_terminal_sessions re-reads them.
+
+Credentials and host keys
+- Login uses Termius' saved identity, key and jump hosts. A first-time host-key prompt
+  is answered per TERMIUS_HOSTKEY (default "Add and continue"); a CHANGED key is never
+  accepted. A login password prompt is not answered: read it and ask the human.
+- sudo=true is the one place a secret moves, and Termius types its own saved password
+  inside its renderer: it is never read here and never returned. It is answered during
+  a `sudo -v` of its own, before your command exists, and only for a line that IS this
+  call's prompt marker -- never a program's own "Password:". Your command then runs
+  under `sudo -n`, which cannot prompt at all. A refused password is not typed again:
+  three tries lock the account on most hosts.
+
+Output costs
+- Every result is the output only, with an exit code; the command is not echoed back.
+- Output is capped. Reduce on the host (grep, awk, tail, sort | uniq -c, md5sum) rather
+  than returning everything; get_file for a whole file, read_terminal(new_only=true)
+  when polling.
+- run_script and put_file take multi-line text as-is: do not fold a script into one
+  command line or base64 it yourself.
+"""
+
+mcp = FastMCP("termius", instructions=INSTRUCTIONS)
 
 
 # ---------- CDP plumbing ----------------------------------------------------
@@ -193,8 +253,14 @@ async def _resolve(page: Page, session: str | None, strict: bool = False) -> dic
         if len(hits) == 1:
             return hits[0]
         what = "matches several" if hits else "matches no"
-        raise RuntimeError(f"{session!r} {what} session. Open: "
-                           + ", ".join(f"{s['name']} ({s['id'][:8]})" for s in sessions))
+        # An id that looks like a tab id but matches nothing is almost always a tab id
+        # that has aged out: Termius mints a new one when it reconnects a host, and the
+        # old one keeps looking plausible, so say it instead of leaving a lookup to it.
+        stale = (not hits and re.fullmatch(r"[0-9a-fA-F]{6,}(-[0-9a-fA-F-]*)?", session))
+        hint = (" Tab ids change whenever Termius reconnects a host, so one from earlier "
+                "in the conversation goes stale; use a host NAME, or re-read the ids with "
+                "list_terminal_sessions." if stale else "")
+        raise RuntimeError(f"{session!r} {what} session.{hint} Open: " + _tab_hint(sessions))
     if len(sessions) == 1:
         return sessions[0]
     # Input tools must name the target: falling back to the active tab would send
@@ -297,12 +363,24 @@ def _read_claim(tab_id: str) -> dict | None:
     return c
 
 
+def _write_json(path: Path, payload: dict, tmp_suffix: str) -> None:
+    """Atomic, and 0600 from the moment it exists. These files name the owning session
+    and its token: not a credential, but an ownership handle, and no other account on
+    the machine has any business reading it."""
+    tmp = path.with_suffix(tmp_suffix)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(payload))
+    except BaseException:
+        os.unlink(tmp)
+        raise
+    os.replace(tmp, path)
+
+
 def _write_claim(tab_id: str, since: float | None = None) -> None:
     now = time.time()
-    p = _claim_path(tab_id)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps({**OWNER, "since": since or now, "last": now}))
-    os.replace(tmp, p)
+    _write_json(_claim_path(tab_id), {**OWNER, "since": since or now, "last": now}, ".tmp")
 
 
 def _opened_path(tab_id: str) -> Path:
@@ -310,14 +388,13 @@ def _opened_path(tab_id: str) -> Path:
 
 
 def _mark_opened(tab_id: str) -> None:
-    """Record that connect_host (not a human) opened this tab. Survives the opener's exit, so
-    a later session can reuse the tab; whether it may is still decided by the claim."""
+    """Record that connect_host (not a human) opened this tab, so list_terminal_sessions
+    can say whose it is and _reuse_tab can tell it apart from a human's tab. Outlives the
+    opener (reuse still needs a token match), and is swept when the tab goes away."""
     LOCK_DIR.mkdir(mode=0o700, exist_ok=True)
-    p = _opened_path(tab_id)
-    tmp = p.with_suffix(".otmp")
-    tmp.write_text(json.dumps({"session": OWNER["session"], "token": OWNER["token"],
-                               "pid": OWNER["pid"], "at": time.time()}))
-    os.replace(tmp, p)
+    _write_json(_opened_path(tab_id),
+                {"session": OWNER["session"], "token": OWNER["token"],
+                 "pid": OWNER["pid"], "at": time.time()}, ".otmp")
 
 
 def _read_opened(tab_id: str) -> dict | None:
@@ -327,8 +404,60 @@ def _read_opened(tab_id: str) -> dict | None:
         return None
 
 
+# ---------- dirty tabs ------------------------------------------------------
+# A command that did not come back to a marker leaves the tab in an unknown state: the
+# shell may be at a continuation prompt, a program may still own the foreground, or the
+# marker may simply have been swallowed by a comment. The next line typed into that tab
+# can run somewhere nobody meant it to, so the tab is blocked until a human-visible
+# interrupt (ctrl-c) is seen to return it to a clean prompt. The marker is a file, not
+# process memory, because every KiroCrew session has its own MCP process and a tab is
+# reused across them.
+def _dirty_path(tab_id: str) -> Path:
+    return LOCK_DIR / (re.sub(r"[^A-Za-z0-9_-]", "_", tab_id) + ".dirty")
+
+
+def _mark_dirty(tab_id: str, reason: str) -> None:
+    LOCK_DIR.mkdir(mode=0o700, exist_ok=True)
+    _write_json(_dirty_path(tab_id), {"reason": reason, "at": time.time()}, ".dtmp")
+
+
+def _dirty_reason(tab_id: str) -> str | None:
+    try:
+        return json.loads(_dirty_path(tab_id).read_text()).get("reason")
+    except (FileNotFoundError, ValueError, AttributeError):
+        return None
+
+
+def _clear_dirty(tab_id: str) -> None:
+    _dirty_path(tab_id).unlink(missing_ok=True)
+
+
+def _dirty_message(s: dict, reason: str) -> str:
+    return (f"tab {s['name']} is blocked: {reason}. Nothing was typed. Send "
+            f"send_key('ctrl-c', session='{s['id'][:8]}') to interrupt it; the tab "
+            "becomes usable again once it is back at a clean prompt.")
+
+
+def _raise_if_dirty(s: dict) -> None:
+    reason = _dirty_reason(s["id"])
+    if reason:
+        raise RuntimeError(_dirty_message(s, reason))
+
+
 def _mine(c: dict | None) -> bool:
     return bool(c) and c.get("token") == OWNER["token"]
+
+
+def _tab_hint(sessions: list[dict]) -> str:
+    """Name a few candidate tabs, not every one of them. A vault worked for a while has
+    dozens of tabs open, and spelling them all out turns one wrong id into a wall of
+    text -- the cost this server exists to avoid. This session's own tabs come first:
+    they are the ones the caller almost certainly meant."""
+    ordered = sorted(sessions, key=lambda s: not _mine(_read_opened(s["id"])))
+    shown = ordered[:HINT_TABS]
+    out = ", ".join(f"{s['name']} ({s['id'][:8]})" for s in shown)
+    rest = len(ordered) - len(shown)
+    return out + (f", and {rest} more (list_terminal_sessions)" if rest else "")
 
 
 def _describe(c: dict) -> str:
@@ -355,6 +484,59 @@ def _touch_claim(s: dict) -> None:
             _write_claim(s["id"], c["since"])
 
 
+# A per-tab marker is named after a Termius tab id (a uuid); claims.mutex and
+# connect.lock are not and must survive the sweep.
+TAB_STEM = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F-]{4,}$")
+
+
+def _sweep_markers(sessions: list[dict], partial: bool = False) -> None:
+    """Delete markers for tabs Termius no longer has. Nothing expires these files on its
+    own: a session that ends leaves its .opened and .lock behind, and they accumulate
+    (63 files, some two days old, before this existed). Best effort -- a sweep must never
+    fail the call it is folded into.
+
+    `partial` means the tab list is known to be incomplete (more than one Termius main
+    window), and then nothing is swept: a tab that is alive in the window this server
+    cannot see looks exactly like a tab that is gone."""
+    if partial:
+        return
+    try:
+        live = {s["id"] for s in sessions}
+        stale = [f for f in LOCK_DIR.iterdir()
+                 if f.suffix in (".opened", ".claim", ".lock", ".dirty")
+                 and TAB_STEM.match(f.stem) and f.stem not in live]
+    except OSError:
+        return
+    for gone in [t for t in _LAST_ROW if t not in live]:
+        _LAST_ROW.pop(gone, None)           # same reason: nothing else ever drops these
+    for f in stale:
+        try:
+            if f.suffix == ".lock":
+                # Only when nobody holds it. Unlinking a held lock file would let the
+                # next caller create a fresh inode and two callers each believe they
+                # hold the tab -- exactly what the lock exists to prevent.
+                fd = os.open(f, os.O_RDWR)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    f.unlink(missing_ok=True)
+                except BlockingIOError:
+                    continue
+                finally:
+                    os.close(fd)
+            else:
+                # A live claim means the tab is not gone at all: it was opened after the
+                # tab list this sweep ran against was read, and a session is working in
+                # it right now. Taking its .claim would free a tab someone holds; taking
+                # its .opened would make _reuse_tab stop recognising the tab, so the next
+                # connect_host opens a duplicate.
+                with _claims_mutex():
+                    c = _read_claim(f.stem)     # None once dead or idled out
+                    if c is None or _mine(c):
+                        f.unlink(missing_ok=True)
+        except OSError:
+            continue
+
+
 # ---------- tools -----------------------------------------------------------
 
 @mcp.tool(annotations=READ)
@@ -370,6 +552,9 @@ async def list_hosts(query: str | None = None) -> str:
     rows = [f"{h['label']}\t{h['username'] or '-'}@{h['address']}:{h['port'] or 22}"
             f"\tgroup={h['group'] or '-'}\tauth={h['auth']}"
             + (f"\tjump={h['jump_hosts']}" if h["jump_hosts"] else "")
+            # Termius' own saved OS, when the host has one: free, and worth having
+            # before choosing commands. connect_host probes the live host for the rest.
+            + (f"\tos={h['os']}" if h.get("os") else "")
             for h in hosts]
     return "\n".join(rows) or "(no hosts)"
 
@@ -421,26 +606,29 @@ async def _connect_lock():
 
 
 def _reuse_tab(sessions: list[dict], want: str, label: str, claim: bool) -> dict | None:
-    """A connected tab of host `want` this session opened and may use, claimed if `claim`.
-    Own claim first, then an unclaimed one. None = no tab of that host at all (open one).
-    Raises when tabs exist but cannot be used safely, so the caller never opens a duplicate
-    behind another session's back."""
+    """(a connected tab of host `want` this session opened and may use, whether THIS call
+    created its claim), claimed if `claim`. Own claim first, then an unclaimed one.
+    (None, False) = no tab of that host at all (open one). Raises when tabs exist but
+    cannot be used safely, so the caller never opens a duplicate behind another session's
+    back. The second element decides who may release: a claim the caller already held is
+    not this call's to give away."""
     # Only tabs THIS session opened through connect_host. A tab a human opened, or one another
     # session opened, is never taken implicitly (claim_terminal does that, explicitly).
     tabs = [s for s in sessions if (s["host"] or "").lower() == want and s["connected"]
             and (_read_opened(s["id"]) or {}).get("token") == OWNER["token"]]
     if not tabs:
-        return None
+        return None, False
     with _claims_mutex():
         claims = {t["id"]: _read_claim(t["id"]) for t in tabs}
         mine = [t for t in tabs if _mine(claims[t["id"]])]
         free = [t for t in tabs if not claims[t["id"]]]
         pick = mine or free
         if len(pick) == 1:
+            t = pick[0]
+            held = bool(claims[t["id"]])         # already ours before this call
             if claim:
-                t = pick[0]
                 _write_claim(t["id"], claims[t["id"]]["since"] if claims[t["id"]] else None)
-            return pick[0]
+            return t, not held
         if len(pick) > 1:
             ids = ", ".join(t["id"][:8] for t in pick)
             raise RuntimeError(f"{len(pick)} tabs of {label} are available ({ids}); nothing was "
@@ -452,22 +640,123 @@ def _reuse_tab(sessions: list[dict], want: str, label: str, claim: bool) -> dict
                            "new_tab=true to open a separate tab.")
 
 
-@mcp.tool(annotations=EXEC)
-async def connect_host(host: str, dry_run: bool = False, wait: int = 30,
-                       new_tab: bool = False) -> str:
-    """Get a tab for a SAVED Termius host (exact label from list_hosts). A tab that
-    THIS session's connect_host opened earlier (list_terminal_sessions marks it "opened by
-    agent: THIS session") and that nobody else has claimed is REUSED; otherwise a NEW TAB is
-    opened (wait until connected, then claim). Tabs a human or another session opened are
-    never reused implicitly. `new_tab=true` always opens a new tab. A tab claimed by another session is
-    never taken: the call fails and says who holds it.
-    Termius' own saved identity / key / jump hosts are used; no credential is read or
-    passed here. Only saved hosts: no free-form address, no new window. A first-time
-    host-key prompt is answered per TERMIUS_HOSTKEY (default: "Add and continue", the
-    fingerprint is reported back; a CHANGED key is never accepted). A password prompt
-    is NOT answered: read_terminal and ask the human.
-    `dry_run=true` only checks that the host and Termius' connect function are found.
-    TERMIUS_CONNECT_ALLOW (comma separated labels) can restrict which hosts are allowed."""
+# ---------- host probe -----------------------------------------------------
+# Which OS / userland the caller is actually talking to, read once from the shell that
+# just opened. Without it the caller discovers the answer by failure: `ss -H` and
+# `ip -br` do not exist before iproute2 4.x, and these hosts predate it, so a command
+# written for a current Linux comes back as a usage error and has to be sent again.
+# One line, read-only, in a SUBSHELL so sourcing os-release leaves no variables behind.
+PROBE_MARK = "kcprobe"
+PROBE_FIELDS = ("os", "kernel", "arch", "shell", "iproute2")
+# `[ -r ... ] &&` before sourcing, never a bare `.`: a dot that cannot find its file is a
+# special-builtin error that EXITS a POSIX shell, so on a host without /etc/os-release
+# (CentOS 6 has /etc/redhat-release instead) the whole line would die before printf.
+# `echo none` not `echo -`: zsh's echo prints a lone "-" as an empty line.
+PROBE_CMD = (
+    "([ -r /etc/os-release ] && . /etc/os-release; "
+    f"printf '{PROBE_MARK} os=%s|kernel=%s|arch=%s|shell=%s|iproute2=%s\\n' "
+    '"${PRETTY_NAME:-$(head -1 /etc/redhat-release 2>/dev/null || uname -sr)}" '
+    '"$(uname -r)" "$(uname -m)" "${SHELL##*/}" "$(ss -V 2>/dev/null || echo none)")'
+)
+PROBE_TIMEOUT = 15
+# A fresh shell may still be printing its MOTD; wait for the prompt before typing.
+PROBE_PROMPT_TRIES = 15
+
+
+def _parse_probe(lines: list[str]) -> dict | None:
+    """The marked line's fields. The echoed command carries the same words but starts
+    with `printf`, so only a line that BEGINS with the marker counts."""
+    for ln in reversed(lines):
+        ln = ln.lstrip()
+        if not ln.startswith(PROBE_MARK + " "):
+            continue
+        kv = {}
+        for part in ln[len(PROBE_MARK) + 1:].split("|"):
+            k, _, v = part.partition("=")
+            if k.strip() in PROBE_FIELDS and v.strip() not in ("", "-"):
+                kv[k.strip()] = v.strip()
+        return kv or None
+    return None
+
+
+async def _probe_host(p: Page, s: dict) -> tuple[dict | None, str | None]:
+    """(facts, error) for the tab that just connected. NEVER raises: a connect that
+    worked must not be reported as failed because the probe was not, and the caller
+    still gets the tab id either way. The error is returned, not swallowed."""
+    try:
+        reason = _dirty_reason(s["id"])
+        if reason:
+            return None, f"tab is blocked: {reason}"
+        for _ in range(PROBE_PROMPT_TRIES):
+            if _at_prompt(await p.call("read", s["id"])):
+                break
+            await asyncio.sleep(0.4)
+        async with _tab_lock(s):
+            status, last, _ = await _run_locked(p, s, PROBE_CMD, PROBE_TIMEOUT)
+    except Exception as e:                      # reported in the return value, see above
+        return None, str(e) or e.__class__.__name__
+    body = list(last or [])
+    if status == "done" and body:
+        body = body[:-1]                        # drop the fresh prompt
+    facts = _parse_probe(body)
+    if not facts:
+        return None, f"no probe line came back (status: {status})"
+    return facts, None
+
+
+# ssh already wrote WHY it failed into the tab. Without reading it the caller is told
+# only "not connected" and has to go digging -- checking its own egress IP, opening a
+# second tab -- to tell a dropped VPN from a refused password.
+CONNECT_HINTS = (
+    (("operation timed out", "connection timed out", "no route to host",
+      "network is unreachable", "host is down"),
+     "nothing answered: VPN down, firewall, or the host is off"),
+    (("connection refused",), "something answered but refused the SSH port"),
+    (("permission denied", "authentication failed", "too many authentication failures",
+      "no supported authentication"),
+     "sshd answered and refused the credentials, so the network path is fine"),
+    (("can not be established", "host key", "authenticity"),
+     "a host-key prompt is waiting to be answered"),
+    (("name or service not known", "could not resolve", "nodename nor servname"),
+     "the host name did not resolve"),
+)
+
+
+async def _connect_trouble(p: Page, s: dict) -> str:
+    """One sentence on why a tab opened but never connected, plus ssh's own last lines."""
+    try:
+        data = await p.call("read", s["id"])
+    except Exception:
+        return ""
+    # A bare shell prompt says nothing about the failure; quoting it back as evidence
+    # would only look like evidence.
+    tail = [ln for ln in _clean(data["lines"])[-8:] if ln.strip() and not _is_prompt(ln)]
+    low = " ".join(tail).lower()
+    hint = next((h for needles, h in CONNECT_HINTS if any(n in low for n in needles)), None)
+    shown = " | ".join(tail[-3:])
+    if hint:
+        return f"{hint}. Terminal says: {shown}"
+    return f"Terminal says: {shown}" if shown else _said_nothing(s)
+
+
+def _said_nothing(s: dict) -> str:
+    """An empty tab is itself the answer, not a reason to go and look. Termius writes a
+    refused port, a rejected credential, a host-key prompt and a DNS failure into the
+    tab; with no route at all it writes nothing and ssh's own timeout never arrives
+    (verified 2026-12-03 with the VPN down: DISCONNECTED, not one character on screen).
+    So silence points outward -- at this machine's path to the host, not at the host."""
+    where = f" from {s['address']}" if s.get("address") else ""
+    return ("nothing was printed at all" + where + ", so the packets are being dropped on "
+            "the way out: no route to the host (VPN down?) or a firewall discarding them. "
+            "A refused port, a rejected credential, a host-key prompt or a DNS failure "
+            "would each have written a line. Check this machine's route, not the host")
+
+
+async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
+                       new_tab: bool = False, probe: bool = True) -> dict:
+    """Get a CLAIMED tab for a saved host and return the parts (never a message):
+    {kind: dry-reuse|dry-open|reused|opened, s, label, hostkey, facts, ...}.
+    connect_host turns this into text; run_on_host uses the tab directly."""
     if not _connect_allowed(host):
         raise RuntimeError(f"host {host!r} is not in TERMIUS_CONNECT_ALLOW; nothing was opened.")
     wait = max(1, min(int(wait), CONNECT_WAIT_MAX))
@@ -477,22 +766,19 @@ async def connect_host(host: str, dry_run: bool = False, wait: int = 30,
             raise RuntimeError(_window_warning(p) + " Nothing was opened.")
         async with _connect_lock():
             existing = await p.call("sessions")
+            _sweep_markers(existing)        # before this tab's own markers are written
             before = {s["id"] for s in existing}
             # Resolve the label first (dry run opens nothing) so reuse can be checked.
             res = await p.call("connectHost", host, True)
             want = (res["label"] or "").lower()
             if not new_tab:
-                reuse = _reuse_tab(existing, want, res["label"], claim=not dry_run)
+                reuse, new_claim = _reuse_tab(existing, want, res["label"],
+                                              claim=not dry_run)
                 if reuse:
-                    if dry_run:
-                        return (f"dry run ok: would reuse tab {reuse['id'][:8]} "
-                                f"({res['label']}); nothing was opened or claimed.")
-                    return (f"[{reuse['name']}] reused existing tab {reuse['id'][:8]} - connected. "
-                            f"Claimed by this session; use session='{reuse['id'][:8]}'. "
-                            "Pass new_tab=true to open a separate tab instead.")
+                    return {"kind": "dry-reuse" if dry_run else "reused", "s": reuse,
+                            "label": res["label"], "new_claim": new_claim}
             if dry_run:
-                return (f"dry run ok: would open {res['label']} ({res['address']}) "
-                        "in a new tab; nothing was opened.")
+                return {"kind": "dry-open", "label": res["label"], "address": res["address"]}
             res = await p.call("connectHost", host, False)
             want = (res["label"] or "").lower()
             loop = asyncio.get_running_loop()
@@ -522,18 +808,423 @@ async def connect_host(host: str, dry_run: bool = False, wait: int = 30,
             with _claims_mutex():
                 _mark_opened(s["id"])
                 _write_claim(s["id"])
-    state = ("connected" if s["connected"]
-             else f"NOT connected after {wait}s (host-key / password prompt or a failure? "
-                  "read_terminal, do not guess an answer)")
+        # Outside the connect lock (another connect need not wait for this), inside the
+        # claim: only a tab that reached a shell can answer.
+        facts, facts_err, trouble = None, None, None
+        if s["connected"]:
+            if probe:
+                facts, facts_err = await _probe_host(p, s)
+        else:
+            trouble = await _connect_trouble(p, s)
+    return {"kind": "opened", "s": s, "wait": wait, "hostkey": hostkey, "new_claim": True,
+            "hostkey_err": hostkey_err, "facts": facts, "facts_err": facts_err,
+            "trouble": trouble}
+
+
+@mcp.tool(annotations=EXEC)
+async def connect_host(host: str, dry_run: bool = False, wait: int = 30,
+                       new_tab: bool = False, probe: bool = True) -> str:
+    """Get a tab for a SAVED Termius host (exact label from list_hosts) AND CLAIM IT --
+    no separate claim_terminal call is needed. A tab this session opened earlier and
+    nobody else holds is reused; `new_tab=true` always opens a new one. The new tab is
+    probed and its OS / kernel / arch / shell / iproute2 version reported, so commands
+    can be written for the userland that is really there (`probe=false` skips it).
+    `dry_run=true` resolves the host and opens nothing.
+    Reuse, host-key and credential rules: see this server's instructions.
+    To run one command on one or several hosts, prefer run_on_host."""
+    r = await _connect_tab(host, dry_run=dry_run, wait=wait, new_tab=new_tab, probe=probe)
+    if r["kind"] == "dry-reuse":
+        return (f"dry run ok: would reuse tab {r['s']['id'][:8]} "
+                f"({r['label']}); nothing was opened or claimed.")
+    if r["kind"] == "dry-open":
+        return (f"dry run ok: would open {r['label']} ({r['address']}) "
+                "in a new tab; nothing was opened.")
+    s = r["s"]
+    if r["kind"] == "reused":
+        return (f"[{s['name']}] reused existing tab {s['id'][:8]} - connected. "
+                f"Claimed by this session; use session='{s['id'][:8]}'. "
+                "Pass new_tab=true to open a separate tab instead.")
+    hostkey, facts = r["hostkey"], r["facts"]
+    state = "connected"
+    if not s["connected"]:
+        state = f"NOT connected after {r['wait']}s — " + (
+            r.get("trouble") or "read_terminal to see why, do not guess an answer")
+    if facts:
+        state += " — " + "; ".join(f"{k}={facts[k]}" for k in PROBE_FIELDS if k in facts)
+    elif r["facts_err"]:
+        state += f" (host probe found nothing: {r['facts_err']})"
     note = ""
     if hostkey:
         note = (f" First-time host key {hostkey['fingerprint'] or '(fingerprint unreadable)'} "
                 f"for {hostkey['address']} was accepted via \"{hostkey['pressed']}\" "
                 "(TERMIUS_HOSTKEY); verify it if this host is new to you.")
-    elif hostkey_err:
-        note = f" Host-key prompt left unanswered: {hostkey_err}"
+    elif r["hostkey_err"]:
+        note = f" Host-key prompt left unanswered: {r['hostkey_err']}"
     return (f"[{s['name']}] opened as tab {s['id'][:8]} — {state}.{note} Claimed by this "
             f"session; use session='{s['id'][:8]}'.")
+
+
+HOSTS_MAX = 20
+
+
+async def _run_one_host(name: str, command: str, timeout: int, sudo: bool,
+                        claimed: dict) -> tuple[dict, dict]:
+    r = await _connect_tab(name, probe=False, wait=min(CONNECT_WAIT_MAX, max(10, timeout)))
+    s = r["s"]
+    # Only a claim THIS call created may be released at the end. Releasing one the caller
+    # already held (connect_host, then run_on_host on the same host) would take the tab
+    # out from under its own session's next command, and hand another session the gap.
+    if r.get("new_claim"):
+        claimed[s["id"]] = s["name"]
+    if not s["connected"]:
+        raise RuntimeError(f"tab {s['id'][:8]} opened but never connected. "
+                           + (r.get("trouble") or "read_terminal to see why")
+                           + "; the tab stays open so you can read it"
+                           + ("" if r.get("new_claim")
+                              else ", and your existing claim on it is untouched"))
+    async with Page() as p:
+        live = await _resolve(p, s["id"][:8], strict=True)
+        async with _tab_lock(live):
+            _require_claim(live)
+            out = await _exec(p, live, command, timeout, sudo=sudo)
+            _touch_claim(live)
+    return out, s
+
+
+@mcp.tool(annotations=EXEC)
+async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
+                      sudo: bool = False, repeat: int = 1, interval: int = 0,
+                      keep: bool = False) -> str:
+    """Run ONE command on one or SEVERAL saved hosts in a SINGLE call: it connects (or
+    reuses a tab), claims, runs and releases by itself, so no connect_host /
+    claim_terminal / run_command / release_terminal round trips are needed.
+    Each host reports its own output and `exit=N`; a host that fails is reported and the
+    others still run. Hosts are done one at a time, never in parallel, so a command can
+    never land in the wrong tab. Per-host output is capped, so aggregate on the remote
+    side (grep / awk / sort | uniq -c) rather than returning everything.
+    `repeat` / `interval`: take N samples of the same command, round 1 across every host,
+    then wait `interval` seconds and do round 2.
+    `sudo=true` as in run_command. `keep=true` leaves the tabs claimed for follow-up."""
+    names = [hosts] if isinstance(hosts, str) else list(hosts)
+    names = [n for n in (str(x).strip() for x in names) if n]
+    if not names:
+        raise ValueError("hosts is empty")
+    if len(names) > HOSTS_MAX:
+        raise ValueError(f"at most {HOSTS_MAX} hosts per call ({len(names)} given)")
+    if "\n" in command or "\r" in command:
+        raise ValueError("one command per call (no newlines); use run_script for a script")
+    timeout = max(1, min(int(timeout), 600))
+    repeat = max(1, min(int(repeat), 10))
+    interval = max(0, min(int(interval), 300))
+    cap = max(20, MAX_LINES // (len(names) * repeat))
+
+    blocks, ok, failed, claimed = [], 0, 0, {}
+    # A host that refused sudo is not asked again in a later round or a repeated name:
+    # the password is already known to be wrong, and three tries lock the account.
+    sudo_dead: dict[str, str] = {}
+    try:
+        for rnd in range(1, repeat + 1):
+            if rnd > 1 and interval:
+                await asyncio.sleep(interval)
+            for name in names:
+                tag = name if repeat == 1 else f"{name} round {rnd}/{repeat}"
+                # Keyed on the label as the host resolver reads it, so "web-1" and
+                # "WEB-1" in one call are the same host and not two tries at the same
+                # account's password.
+                key = name.strip().lower()
+                if key in sudo_dead:
+                    failed += 1
+                    blocks.append(f"=== {tag} SKIPPED: {sudo_dead[key]}")
+                    continue
+                try:
+                    out, s = await _run_one_host(name, command, timeout, sudo, claimed)
+                except SudoRefused as e:
+                    failed += 1
+                    blocks.append(f"=== {tag} FAILED: {e}")
+                    sudo_dead[key] = (f"sudo was refused on this host in round {rnd}; the "
+                                      "password was not typed again")
+                    continue
+                except Exception as e:          # one host must not take the others down
+                    failed += 1
+                    blocks.append(f"=== {tag} FAILED: {e}")
+                    continue
+                ok += 1
+                blocks.append(f"=== {tag} [{s['id'][:8]}]" + _rc_bit(out) + "\n"
+                              + (_cap(out["body"], cap) if out["body"] else "(no output)"))
+    finally:
+        if not keep:
+            for tid in claimed:
+                with _claims_mutex():
+                    if _mine(_read_claim(tid)):
+                        _claim_path(tid).unlink(missing_ok=True)
+    head = f"{len(names)} host(s), {ok} ok, {failed} failed"
+    if repeat > 1:
+        head += f", {repeat} rounds {interval}s apart"
+    head += "; tabs left claimed" if keep else "; tabs released (they stay open for reuse)"
+    return head + "\n" + "\n".join(blocks)
+
+
+# ---------- file transfer ---------------------------------------------------
+# There is no transport here, only a keyboard: bytes are base64'd on this side, typed
+# in chunks, and decoded on the far side. That removes the two things that actually go
+# wrong when a caller does it by hand -- quoting a heredoc through nested shells, and
+# base64'ing the payload itself into the conversation -- but it is still typing, so the
+# size is capped and every transfer is checked with md5 rather than assumed.
+XFER_MAX = 256 * 1024
+XFER_CHUNK = 1024
+B64_START, B64_END = "kcb64-start", "kcb64-end"
+XFER_DIR = Path(os.environ.get("TERMIUS_FILE_DIR", f"/tmp/termius-mcp-files-{os.getuid()}"))
+# BSD base64 has no positional file argument and spells decode -D; GNU uses -d. Reading
+# from stdin and trying both spellings covers Linux, macOS and the old userlands.
+B64_DEC = "base64 -d < {src} > {dst} 2>/dev/null || base64 -D < {src} > {dst}"
+# NOT `md5sum < src | cut ... || md5 -q src`: a pipeline's status is the LAST command's,
+# so on a host without md5sum that would exit 0 with empty output and the fallback would
+# never run -- a verified-looking transfer with no checksum behind it.
+MD5 = ("if command -v md5sum >/dev/null 2>&1; then md5sum < {src} | cut -d' ' -f1; "
+       "else md5 -q {src}; fi")
+# The same, reading stdin: both tools digest stdin when given no file, which is how the
+# first N bytes of a file that is still being appended to can be checksummed.
+MD5_STDIN = ("if command -v md5sum >/dev/null 2>&1; then md5sum | cut -d' ' -f1; "
+             "else md5 -q; fi")
+B64_READ = "printf '{start}\\n'; {read}; printf '{end}\\n'"
+
+
+def _one_line(value: str | None, what: str) -> str | None:
+    """A newline in any of these ends the command line early, so the rest of it -- the
+    exit-code marker included -- becomes a second command. run_command refuses newlines
+    for the same reason."""
+    if value is not None and ("\n" in value or "\r" in value):
+        raise ValueError(f"{what} must be a single line (no newlines)")
+    return value
+
+
+@contextlib.asynccontextmanager
+async def _target(host: str | None, session: str | None, timeout: int, keep: bool = False):
+    """Yield (page, tab) for EITHER a saved host (connect or reuse, claim, release when
+    done) OR a tab already claimed by this session. The tab lock is held throughout, so
+    a multi-step transfer cannot be interleaved with another caller's command."""
+    if (host is None) == (session is None):
+        raise ValueError("pass exactly one of host= (a saved Termius host, connected for "
+                         "you) or session= (a tab this session already claimed)")
+    tid = None
+    try:
+        if host is not None:
+            r = await _connect_tab(host, probe=False,
+                                   wait=min(CONNECT_WAIT_MAX, max(10, timeout)))
+            # Same rule as run_on_host: release only a claim this call created. Set
+            # before the connected check, so a tab that never comes up does not leave
+            # this call's claim sitting on it for the next quarter of an hour.
+            if r.get("new_claim"):
+                tid = r["s"]["id"]
+            if not r["s"]["connected"]:
+                raise RuntimeError(f"tab {r['s']['id'][:8]} opened but never connected "
+                                   "(host-key or password prompt? read_terminal)")
+            session = r["s"]["id"][:8]
+        async with Page() as p:
+            s = await _resolve(p, tid[:8] if tid else session, strict=True)
+            async with _tab_lock(s):
+                _require_claim(s)
+                yield p, s
+                _touch_claim(s)
+    finally:
+        if tid and not keep:
+            with _claims_mutex():
+                if _mine(_read_claim(tid)):
+                    _claim_path(tid).unlink(missing_ok=True)
+
+
+async def _step(p: Page, s: dict, command: str, timeout: int, what: str) -> dict:
+    """One command that must succeed, or the transfer stops and says where. A missing
+    exit code is a failure here, not a pass: without it there is no evidence the step
+    worked, and reporting "(mode 755)" for a chmod that never ran is worse than
+    stopping."""
+    out = await _exec(p, s, command, timeout)
+    if out["status"] != "done" or out["rc"] != 0:
+        tail = " / ".join(out["body"][-3:]) or "(no output)"
+        rc = "none came back" if out["rc"] is None else out["rc"]
+        blocked = "; the tab is blocked until send_key('ctrl-c')" \
+            if out["status"] != "done" else ""
+        raise RuntimeError(f"{what} failed (exit={rc}, status={out['status']}): {tail}"
+                           + blocked)
+    return out
+
+
+async def _put_bytes(p: Page, s: dict, data: bytes, remote: str, timeout: int) -> str:
+    """Type `data` into `remote` and return the md5 both sides agree on."""
+    if len(data) > XFER_MAX:
+        raise ValueError(f"{len(data)} bytes is over the {XFER_MAX} byte cap for typing a "
+                         "file into a terminal; split it or use a real transfer")
+    b64 = base64.b64encode(data).decode()
+    q = shlex.quote(remote)
+    stage = f"/tmp/.kc-{uuid.uuid4().hex[:8]}.b64"
+    qs = shlex.quote(stage)
+    chunks = [b64[i:i + XFER_CHUNK] for i in range(0, len(b64), XFER_CHUNK)] or [""]
+    try:
+        for i, chunk in enumerate(chunks):
+            # umask 077 while it is created: the staging file holds the whole payload and
+            # the destination may hold a key or a config, and the host's default umask is
+            # usually 022. A `mode` the caller asked for is applied afterwards.
+            await _step(p, s, f"( umask 077; printf '%s' {shlex.quote(chunk)} "
+                              f"{'>' if i == 0 else '>>'} {qs} )",
+                        timeout, f"writing chunk {i + 1}/{len(chunks)}")
+        await _step(p, s, f"( umask 077; {B64_DEC.format(src=qs, dst=q)} )", timeout,
+                    "decoding on the host")
+        out = await _step(p, s, MD5.format(src=q), timeout, "checksumming on the host")
+    finally:
+        # From the first chunk on, so a failure half way does not leave the payload
+        # sitting in /tmp on the host. A blocked tab is not typed into: the staging file
+        # stays there instead, and the caller is told the tab needs ctrl-c.
+        with contextlib.suppress(Exception):
+            await _exec(p, s, f"rm -f {qs}", timeout)
+    remote_md5 = (out["body"][-1].split()[0] if out["body"] else "")
+    local_md5 = hashlib.md5(data).hexdigest()
+    if remote_md5 != local_md5:
+        raise RuntimeError(f"the file arrived corrupted: host md5 {remote_md5 or '(none)'} "
+                           f"!= local {local_md5}; {remote} may be partial")
+    return local_md5
+
+
+async def _get_bytes(p: Page, s: dict, remote: str, max_bytes: int, timeout: int) -> bytes:
+    q = shlex.quote(remote)
+    size = await _step(p, s, f"wc -c < {q}", timeout, f"sizing {remote}")
+    try:
+        n = int((size["body"][-1] if size["body"] else "").strip())
+    except ValueError:
+        raise RuntimeError(f"could not read the size of {remote}: "
+                           f"{' '.join(size['body'][-2:])}") from None
+    if n > max_bytes:
+        raise ValueError(f"{remote} is {n} bytes, over max_bytes={max_bytes}. Raise it, or "
+                         "reduce on the host first (tail / grep / sort | uniq -c), which is "
+                         "cheaper than moving the whole file")
+    # Every read is of the FIRST n bytes, so a file being appended to (any log) still
+    # checksums: the bytes past n are nobody's business here, and without `head` the md5
+    # of a growing file would never match what came back.
+    head = f"head -c {n} < {q}"
+    out = await _step(p, s, B64_READ.format(start=B64_START, read=f"{head} | base64",
+                                            end=B64_END),
+                      timeout, f"reading {remote}")
+    body = out["body"]
+    try:
+        a = body.index(B64_START) + 1
+        b = body.index(B64_END)
+    except ValueError:
+        raise RuntimeError(f"the base64 markers did not come back for {remote}; the output "
+                           "may have scrolled out of the terminal buffer") from None
+    try:
+        data = base64.b64decode("".join(x.strip() for x in body[a:b]), validate=False)
+    except binascii.Error as e:
+        raise RuntimeError(f"what came back for {remote} is not valid base64 ({e}); the "
+                           "terminal may have wrapped or dropped part of it") from None
+    if len(data) != n:
+        raise RuntimeError(f"{remote} is {n} bytes on the host but {len(data)} came back; "
+                           "treat this as a failed read")
+    # The length alone is not a checksum: base64 is decoded with validate=False, so a
+    # character the terminal mangled is dropped silently and a same-length corruption
+    # reads as a clean transfer. put_file compares md5; so does this.
+    sums = await _step(p, s, f"{head} | ( {MD5_STDIN} )", timeout,
+                       f"checksumming {remote}")
+    remote_md5 = (sums["body"][-1].split()[0] if sums["body"] else "")
+    local_md5 = hashlib.md5(data).hexdigest()
+    if remote_md5 != local_md5:
+        raise RuntimeError(f"what came back for {remote} does not match the host: md5 "
+                           f"{local_md5} here, {remote_md5 or '(none)'} there; treat this "
+                           "as a failed read")
+    return data
+
+
+@mcp.tool(annotations=EXEC)
+async def put_file(remote_path: str, content: str | None = None, local_path: str | None = None,
+                   host: str | None = None, session: str | None = None,
+                   mode: str | None = None, timeout: int = 60, keep: bool = False) -> str:
+    """Write a file onto a host WITHOUT pasting it into a command line: give `content`
+    (or `local_path` to read it from this machine) and it is base64'd here, typed in
+    chunks and decoded there, then checked with md5 both sides. No heredoc, no nested
+    quoting, no escaping the payload yourself.
+    Target: `host=` a saved Termius host (connected and released for you) or `session=`
+    a tab you hold. `mode` chmods it afterwards (e.g. "755")."""
+    if (content is None) == (local_path is None):
+        raise ValueError("pass exactly one of content= or local_path=")
+    _one_line(remote_path, "remote_path")
+    _one_line(mode, "mode")
+    data = (Path(local_path).read_bytes() if local_path is not None
+            else content.encode())
+    async with _target(host, session, timeout, keep) as (p, s):
+        md5 = await _put_bytes(p, s, data, remote_path, timeout)
+        if mode:
+            await _step(p, s, f"chmod {shlex.quote(mode)} {shlex.quote(remote_path)}",
+                        timeout, "chmod")
+    return (f"[{s['name']}] wrote {len(data)} bytes to {remote_path}"
+            + (f" (mode {mode})" if mode else "") + f", md5 {md5} verified on both sides")
+
+
+@mcp.tool(annotations=EXEC)
+async def get_file(remote_path: str, host: str | None = None, session: str | None = None,
+                   max_bytes: int = 65536, timeout: int = 60, inline: bool = False,
+                   keep: bool = False) -> str:
+    """Copy a file off a host to THIS machine and return its local path, size and md5 --
+    not its contents, so a big file cannot flood the conversation. `inline=true` also
+    returns the text when it is small. Refuses anything over `max_bytes`: reduce it on
+    the host first (grep / tail / sort | uniq -c) rather than moving it all."""
+    _one_line(remote_path, "remote_path")
+    async with _target(host, session, timeout, keep) as (p, s):
+        data = await _get_bytes(p, s, remote_path, max_bytes, timeout)
+    XFER_DIR.mkdir(mode=0o700, exist_ok=True)
+    local = XFER_DIR / f"{re.sub(r'[^A-Za-z0-9._-]', '_', Path(remote_path).name)}"
+    local.write_bytes(data)
+    os.chmod(local, 0o600)
+    head = (f"[{s['name']}] {remote_path} -> {local} ({len(data)} bytes, "
+            f"md5 {hashlib.md5(data).hexdigest()})")
+    if inline and len(data) <= 4096:
+        try:
+            return head + "\n" + data.decode()
+        except UnicodeDecodeError:
+            return head + "\n(not text, so not shown inline)"
+    return head
+
+
+@mcp.tool(annotations=EXEC)
+async def run_script(script: str | None = None, local_path: str | None = None,
+                     host: str | None = None, session: str | None = None,
+                     args: str = "", interpreter: str | None = None, timeout: int = 120,
+                     sudo: bool = False, keep: bool = False) -> str:
+    """Run a MULTI-LINE script on a host: it is uploaded to a temp file, executed there,
+    removed again, and its output and `exit=N` come back. Use this instead of folding a
+    script into one command line -- no quote escaping, no base64 by hand, and the
+    script's own text is not echoed back.
+    `script` is the text (or `local_path` to read it here). A `#!` line is honoured;
+    otherwise `sh` runs it, or pass `interpreter` (e.g. "python3", "bash").
+    `args` is appended to the command. `sudo=true` runs the script as root."""
+    if (script is None) == (local_path is None):
+        raise ValueError("pass exactly one of script= or local_path=")
+    _one_line(args, "args")
+    _one_line(interpreter, "interpreter")
+    text = (Path(local_path).read_text() if local_path is not None else script)
+    if not text.strip():
+        raise ValueError("the script is empty")
+    shebang = text.startswith("#!")
+    remote = f"/tmp/.kc-{uuid.uuid4().hex[:8]}.sh"
+    q = shlex.quote(remote)
+    if shebang and not interpreter:
+        runner = q
+    else:
+        # Quote each word, not the whole string: `interpreter="python3 -u"` is a command
+        # with a flag, and quoting it whole looks for a file called "python3 -u".
+        words = shlex.split(interpreter) if interpreter else ["sh"]
+        if not words:
+            raise ValueError("interpreter is empty")
+        runner = " ".join(shlex.quote(w) for w in words) + f" {q}"
+    async with _target(host, session, timeout, keep) as (p, s):
+        try:
+            await _put_bytes(p, s, text.encode(), remote, min(timeout, 120))
+            if shebang and not interpreter:
+                await _step(p, s, f"chmod 700 {q}", timeout, "chmod")
+            out = await _exec(p, s, f"{runner}{(' ' + args) if args else ''}",
+                              timeout, sudo=sudo)
+        finally:
+            # Covers a failed upload too: the script is the caller's text, and leaving
+            # it in /tmp on the host is exactly what this tool exists to avoid.
+            await _exec(p, s, f"rm -f {q}", min(timeout, 30))
+    return _fmt_result(s["name"], out, MAX_LINES)
 
 
 @mcp.tool(annotations=READ)
@@ -563,6 +1254,8 @@ async def list_terminal_sessions() -> str:
     async with Page() as p:
         ss = await p.call("sessions")
         warn = _window_warning(p)
+        partial = p.windows > 1
+    _sweep_markers(ss, partial=partial)
     if not ss:
         return "(no open sessions — open one in Termius)"
     rows = []
@@ -618,18 +1311,42 @@ async def release_terminal(session: str) -> str:
     return f"[{s['name']}] released" if c else f"[{s['name']}] was not claimed"
 
 
+# Where this session's last read of each tab ended: the row, and the text that was on
+# it. The row alone is not enough -- reading again FROM that row re-returns the line the
+# cursor was sitting on, so the text is kept to tell "the same line again" (drop it)
+# from "that line has grown since" (return it whole). Swept with the tab's markers.
+_LAST_ROW: dict[str, tuple[int, str]] = {}
+
+
 @mcp.tool(annotations=READ)
-async def read_terminal(session: str | None = None, lines: int = 40, scrollback: bool = False) -> str:
+async def read_terminal(session: str | None = None, lines: int = 40,
+                        scrollback: bool = False, new_only: bool = False) -> str:
     """Read terminal text (ANSI stripped, blank runs collapsed). Default: last `lines`
-    lines of the screen. `scrollback=true` reads the whole history (capped)."""
+    lines of the screen. `scrollback=true` reads the whole history (capped).
+    `new_only=true` returns only what appeared since this session's previous read of
+    this tab -- use it when polling a long-running command, so each poll costs the new
+    output instead of the whole screen again."""
     async with Page() as p:
         s = await _resolve(p, session)
-        data = await p.call("scrollback" if scrollback else "read", s["id"])
+        seen = _LAST_ROW.get(s["id"]) if new_only else None
+        if scrollback:
+            data = await p.call("scrollback", s["id"])
+        elif seen:
+            data = await p.call("read", s["id"], seen[0])
+        else:
+            data = await p.call("read", s["id"])
         warn = _window_warning(p)
     text = _clean(data["lines"])
     limit = MAX_LINES if scrollback else max(1, min(lines, MAX_LINES))
     if not scrollback:
-        text = text[-limit:]
+        cursor_line = text[-1] if text else ""
+        if seen and text and text[0] == seen[1]:
+            text = text[1:]                 # the cursor line, unchanged since last time
+        elif not new_only:
+            text = text[-limit:]
+        _LAST_ROW[s["id"]] = (data.get("cursor_row", 0), cursor_line)
+    if new_only and not text:
+        return f"[{s['name']}] (nothing new since the last read)"
     return f"[{s['name']}]\n" + _cap(text, limit) + (f"\n{warn}" if warn else "")
 
 
@@ -643,6 +1360,7 @@ async def send_text(text: str, session: str | None = None) -> str:
         s = await _resolve(p, session, strict=True)
         async with _tab_lock(s):
             _require_claim(s)
+            _raise_if_dirty(s)
             await p.call("input", s["id"], text)
             await asyncio.sleep(0.3)
             data = await p.call("read", s["id"])
@@ -652,21 +1370,169 @@ async def send_text(text: str, session: str | None = None) -> str:
 @mcp.tool(annotations=TYPE)
 async def send_key(key: str, session: str | None = None) -> str:
     """Send one control key: enter, tab, esc, backspace, ctrl-c, ctrl-d, ctrl-u, ctrl-l,
-    ctrl-z, ctrl-r, up, down, left, right, q, y, n. Note 'enter' submits whatever is typed."""
-    seq = KEYS.get(key.lower())
+    ctrl-z, ctrl-r, up, down, left, right, q, y, n. Note 'enter' submits whatever is typed.
+
+    A blocked tab accepts only ctrl-c, and only stays unblocked if the interrupt really
+    brought back a clean prompt."""
+    key = key.lower()
+    seq = KEYS.get(key)
     if seq is None:
         raise ValueError(f"unknown key {key!r}; one of: {', '.join(KEYS)}")
     async with Page() as p:
         s = await _resolve(p, session, strict=True)
         async with _tab_lock(s):
             _require_claim(s)
+            reason = _dirty_reason(s["id"])
+            if reason and key != "ctrl-c":
+                raise RuntimeError(_dirty_message(s, reason))
             await p.call("input", s["id"], seq)
             await asyncio.sleep(0.4)
             data = await p.call("read", s["id"])
-    return f"[{s['name']}]\n" + "\n".join(_clean(data["lines"])[-5:])
+            note = ""
+            if reason and key == "ctrl-c":
+                await asyncio.sleep(SETTLE)
+                again = await p.call("read", s["id"])
+                if _at_prompt(again) and again["lines"] == data["lines"] \
+                        and again["cursor_row"] == data["cursor_row"]:
+                    _clear_dirty(s["id"])
+                    note = "\n(tab unblocked: back at a clean prompt)"
+                else:
+                    note = "\n(tab still blocked: not back at a clean prompt)"
+    return f"[{s['name']}]\n" + "\n".join(_clean(data["lines"])[-5:]) + note
 
 
-async def _run_locked(p: Page, s: dict, command: str, timeout: int):
+# ---------- exit codes and sudo --------------------------------------------
+# A terminal hands back text, not a process result, so the exit code has to be asked
+# for: every command gets `; printf '\nkcrc=%s\n' $?` appended and that line is taken
+# back out of the output. Without it the caller can only guess success from wording.
+RC_MARK = "kcrc"
+def _rc_mark() -> str:
+    """A fresh marker per call. A fixed one can be printed by the command's own output,
+    and then a timed-out command reports the exit code of nothing at all."""
+    return f"{RC_MARK}-{uuid.uuid4().hex[:8]}"
+
+
+def _rc_suffix(mark: str) -> str:
+    return f"; printf '\\n{mark}=%s\\n' $?"
+
+
+def _rc_re(mark: str) -> re.Pattern:
+    return re.compile(rf"^{re.escape(mark)}=(-?\d+)$")
+
+
+# A trailing backslash is not here: shlex already rejects a dangling escape, and it can
+# tell `echo foo\\` (complete, prints a backslash) from `echo foo\` (a continuation).
+# Tails that leave the shell waiting for more input, or that would make the exit-code
+# suffix part of a pipeline instead of the command which reports it. Everything else is
+# left to the shell on purpose: a command that cannot finish on its own (an unclosed
+# `if`, a heredoc) never prints the marker, so it times out, and a tab that did not
+# finish is blocked until ctrl-c (see _mark_dirty). Trying to recognise every piece of
+# shell grammar here only produced false refusals of valid commands.
+OPEN_TAIL = ("|", "||", "&&", "|&", "<&", ">>&", ">&", "&>", "&>>")
+
+
+def _has_comment(command: str) -> bool:
+    """True when an unquoted, unescaped `#` starts a shell comment. Such a comment would
+    swallow the exit-code marker, and then a command that ran cannot be told from one
+    that never finished. Quotes and escapes are tracked only so a `#` inside them is
+    text: `echo "a # b"`, `echo a#b` and `echo foo\\;#bar` are not comments."""
+    quote, escaped, in_word = None, False, False
+    for ch in command:
+        if escaped:
+            escaped, in_word = False, True
+        elif ch == "\\" and quote != "'":
+            escaped, in_word = True, True
+        elif quote:
+            if ch == quote:
+                quote = None
+            in_word = True
+        elif ch in "'\"":
+            quote, in_word = ch, True
+        elif ch == "#" and not in_word:
+            return True
+        elif ch.isspace() or ch in ";|&()<>":
+            in_word = False
+        else:
+            in_word = True
+    return False
+
+
+def _with_rc(command: str, mark: str) -> str:
+    """What to type so the shell reports the exit code. Only the checks that are exact
+    are made here; the rest is handled by requiring the marker before a call counts as
+    done, and by blocking the tab when it does not come back."""
+    base = command.rstrip()
+    try:
+        shlex.split(command)
+    except ValueError as e:                     # unbalanced quote, dangling backslash
+        raise ValueError(f"this command is not complete ({e}), so the shell would wait for "
+                         "the rest of it. Quote it fully, or use run_script.") from None
+    if base.endswith(OPEN_TAIL):
+        raise ValueError(f"this command ends in {base[-3:].strip()!r}, so the shell would "
+                         "wait for the rest of it, or the exit-code marker would become "
+                         "part of a pipeline. Send one complete command, or put the whole "
+                         "thing in run_script.")
+    if _has_comment(command):
+        raise ValueError("a comment would swallow the exit-code marker, and then there is "
+                         "no way to tell this command apart from one that never finished. "
+                         "Drop the comment.")
+    if base.endswith("&"):                      # background: no `;` after `&`
+        return base + f" printf '\\n{mark}=%s\\n' $?"
+    base = base[:-1].rstrip() if base.endswith(";") else base
+    if not base:
+        raise ValueError("empty command")
+    return base + _rc_suffix(mark)
+
+
+def _take_rc(body: list[str], mark: str) -> tuple[list[str], int | None]:
+    """The output up to the marker line, and the code it carried. Everything after the
+    marker is the shell drawing its next prompt -- one line of it for most shells, two
+    for the framed ones (powerlevel10k, starship, Kali), and a stray prompt line read
+    back as data made put_file compare a prompt against an md5."""
+    rc_re = _rc_re(mark)
+    for i in range(len(body) - 1, -1, -1):
+        m = rc_re.match(body[i].strip())
+        if m:
+            rest = body[:i]
+            # the marker's own leading \n (there so it lands on its own line even when
+            # the output had no trailing newline) must not show up as a blank line
+            while rest and not rest[-1].strip():
+                rest.pop()
+            return rest, int(m.group(1))
+    return body, None
+
+
+def _sudo_wrap(command: str) -> str:
+    """`sudo -n -- sh -c '<command>'`: the whole command line runs as root (pipes and
+    redirections included, which `sudo cmd | other` would not do). `-n` never prompts --
+    the password was dealt with by _sudo_preauth before this command existed, so nothing
+    running here can be asked for it."""
+    return f"sudo -n -- sh -c {shlex.quote(command)}"
+
+
+def _sudo_preauth_cmd(mark: str) -> str:
+    """`sudo -v` on its own, with the prompt marker passed in the ENVIRONMENT.
+
+    `sudo -p <mark>` puts the marker in argv, where any local user can read it off `ps`
+    or /proc/<pid>/cmdline; a program running under that sudo could then print the marker
+    itself and be handed the vault password. sudo reads SUDO_PROMPT from its own
+    environment instead, and a setuid binary's environ is not readable by other users.
+    Validating first also means the caller's command has not started yet, so there is
+    nothing on the host that could forge the prompt at the moment we answer it."""
+    return f"SUDO_PROMPT={shlex.quote(mark)} sudo -v"
+
+
+async def _answer_sudo(p: Page, s: dict) -> None:
+    """Have the Termius renderer type its own saved password for this host into the tab.
+    The bridge reads it and types it INSIDE the renderer and returns nothing, so the
+    password never crosses the CDP wire, never enters this process, and cannot reach
+    the model. It is still a secret being typed into a shell: only ever for a prompt
+    this server put there itself (the per-call marker)."""
+    await p.call("typeHostPassword", s["id"])
+
+
+async def _run_locked(p: Page, s: dict, command: str, timeout: int,
+                      sudo_mark: str | None = None, rc_re: re.Pattern | None = None):
     if not s["connected"]:
         raise RuntimeError(f"session {s['name']} is disconnected")
     before = await p.call("read", s["id"])
@@ -707,6 +1573,7 @@ async def _run_locked(p: Page, s: dict, command: str, timeout: int):
     await p.call("input", s["id"], "\r")
     start = echo_end + 1
     status, last, stable = "timeout", None, 0
+    answered = 0                        # how many sudo prompts have been answered
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     while loop.time() < deadline:
@@ -716,10 +1583,46 @@ async def _run_locked(p: Page, s: dict, command: str, timeout: int):
         tail = cur[-1] if cur else ""
         stable = stable + 1 if cur == last else 0
         last = cur
+        # sudo is asking, with the marker THIS call put in SUDO_PROMPT. The whole line
+        # must BE the marker: `endswith` would hand the password to anything that prints
+        # a line ending in it, and the marker is not a secret. Read from after the echo,
+        # so the marker in the typed command line cannot trigger it either.
+        #
+        # Counted, not flagged: typing the password leaves sudo's prompt on screen (the
+        # password is not echoed, and the blank line the Enter makes is trimmed away), so
+        # "the marker is the last line" stays true while PAM is still checking. A flag
+        # read that as a second prompt and refused a CORRECT password on any host that
+        # took longer than one poll. A real re-prompt prints the marker AGAIN, on its own
+        # new line, after "Sorry, try again."
+        prompts = sum(1 for ln in cur if ln.strip() == sudo_mark) if sudo_mark else 0
+        if prompts > answered:
+            if answered:
+                await p.call("input", s["id"], "\x03")      # ctrl-c: never type it twice
+                raise SudoRefused("sudo asked again, so the password Termius has saved for "
+                                  "this host was rejected; the command was interrupted and "
+                                  "nothing further was typed")
+            try:
+                await _answer_sudo(p, s)
+            except Exception as e:
+                await p.call("input", s["id"], "\x03")
+                raise RuntimeError(f"sudo needs a password and none could be typed: {e}. "
+                                   "The command was interrupted; answer it in Termius, or "
+                                   "run a command that does not need sudo.") from None
+            answered, stable, last = prompts, 0, None
+            continue
         # A prompt-looking last line only counts when the cursor really sits after a
         # prompt: "Downloading... 45%" stays on screen unchanged for seconds while the
-        # program is still running, and used to be reported as done.
-        if cur and (tail == prompt or (_at_prompt(data) and stable >= 4)):
+        # program is still running, and used to be reported as done. The marker has to
+        # be there too: a continuation prompt is a prompt by every other test, and
+        # calling that done gets the NEXT command typed into the continuation.
+        # Finished means the marker came back. A prompt on screen is not enough by
+        # itself: a continuation prompt is a prompt by every other test, and a command
+        # that prints the current PS1 and keeps running (`printf "$PS1"; sleep 3`) looks
+        # exactly like one that returned -- and then the next command is typed into a
+        # program that is still in the foreground. Nothing legitimate loses its marker
+        # now that a swallowing comment is refused up front.
+        if cur and (rc_re is None or any(rc_re.match(ln.strip()) for ln in cur)) \
+                and (tail == prompt or (_at_prompt(data) and stable >= 4)):
             status = "done"
             break
         if stable >= 8 and tail.endswith((":", "?", "]")):
@@ -729,30 +1632,115 @@ async def _run_locked(p: Page, s: dict, command: str, timeout: int):
     return status, last, prompt
 
 
+async def _run_one(p: Page, s: dict, typed: str, timeout: int,
+                   sudo_mark: str | None = None) -> dict:
+    """Type one prepared line and return {status, rc, body}: the OUTPUT only, with the
+    echo, the prompt, the exit-code marker and any sudo prompt taken out."""
+    mark = _rc_mark()
+    status, last, _ = await _run_locked(p, s, _with_rc(typed, mark), timeout,
+                                        sudo_mark=sudo_mark, rc_re=_rc_re(mark))
+    body = list(last or [])
+    if status == "done" and body:
+        body = body[:-1]                        # drop the fresh prompt
+    body, rc = _take_rc(body, mark)
+    if sudo_mark:                               # the prompt sudo printed for us
+        body = [ln for ln in body if ln.strip() != sudo_mark]
+    return {"status": status, "rc": rc, "body": body}
+
+
+class SudoRefused(RuntimeError):
+    """The host would not authorise sudo. Separate from every other failure because it
+    must not be retried: each attempt spends one of the account's login attempts, and
+    pam_faillock locks it at three by default."""
+
+
+async def _sudo_preauth(p: Page, s: dict, timeout: int) -> None:
+    """Validate sudo once, in a command of its own, before the caller's command exists.
+    Raises when the password was refused or none is saved; the caller must not retry,
+    because the next attempt spends another of the host's login attempts on a password
+    already known to be wrong (pam_faillock locks the account at three)."""
+    mark = f"kcsudo-{uuid.uuid4().hex[:8]}"
+    out = await _run_one(p, s, _sudo_preauth_cmd(mark), max(5, min(timeout, 60)),
+                         sudo_mark=mark)
+    if out["status"] != "done" or out["rc"] != 0:
+        # Interrupt whatever it is sitting on. `sudoers` can keep PAM's own prompt
+        # instead of SUDO_PROMPT (passprompt_override off), and a PAM module can ask for
+        # something else entirely (an OTP). The password is correctly not typed at a
+        # prompt we did not create -- but leaving that prompt on screen means the next
+        # run_command types a shell command into it, which is both a wasted login
+        # attempt and a command going somewhere nobody meant it to go.
+        if out["status"] != "done":
+            _mark_dirty(s["id"], f"sudo authorisation did not finish "
+                                 f"(status={out['status']})")
+        with contextlib.suppress(Exception):
+            await p.call("input", s["id"], "\x03")
+        tail = " / ".join(out["body"][-2:]) or "(no output)"
+        raise SudoRefused(f"sudo could not be authorised on {s['name']} "
+                          f"(exit={out['rc']}, status={out['status']}): {tail}. The line "
+                          "was interrupted, nothing was run as root, and the password will "
+                          "not be typed again. If the host asks for something other than a "
+                          "password (an OTP), answer it in Termius yourself.")
+
+
+async def _exec(p: Page, s: dict, command: str, timeout: int, sudo: bool = False) -> dict:
+    """One command line, as the caller or (sudo=True) as root.
+
+    A command that does not come back to its exit-code marker leaves the tab in an
+    unknown state, so it is blocked until ctrl-c is seen to restore a clean prompt. That
+    -- not a model of shell grammar -- is what keeps the next command out of a running
+    program or a continuation prompt."""
+    _raise_if_dirty(s)
+    if not sudo:
+        out = await _run_one(p, s, command, timeout)
+    else:
+        await _sudo_preauth(p, s, timeout)
+        out = await _run_one(p, s, _sudo_wrap(command), timeout)
+    if out["status"] != "done":
+        _mark_dirty(s["id"], f"the last command did not finish (status={out['status']})")
+    return out
+
+
+def _rc_bit(out: dict) -> str:
+    """The exit code and, when it did not finish, why."""
+    bit = f" exit={out['rc']}" if out["rc"] is not None else " exit=?"
+    if out["status"] != "done":
+        bit += f" status={out['status']} (NOT necessarily finished; " \
+               "the tab is blocked until send_key('ctrl-c'))"
+    elif out["rc"] is None:
+        bit += " (no exit-code marker came back: a trailing comment or an interactive "\
+               "program can swallow it)"
+    return bit
+
+
+def _fmt_result(name: str, out: dict, cap: int) -> str:
+    """One short header line, then the output. The command itself is NOT repeated: the
+    caller sent it and paying for it twice is the single largest waste in a long script."""
+    return f"[{name}]" + _rc_bit(out) + "\n" + (
+        _cap(out["body"], cap) if out["body"] else "(no output)")
+
+
 @mcp.tool(annotations=EXEC)
-async def run_command(command: str, session: str | None = None, timeout: int = 30) -> str:
-    """EXECUTE a shell command on the remote host in the open Termius session, wait for
-    the prompt to return, and return only the command's output (echo and prompt removed).
-    If it is still running or waiting for input at `timeout`, returns what it has so far
-    with a status line; use read_terminal / send_key('ctrl-c') to follow up.
-    The tab must be claimed by this session first (claim_terminal)."""
+async def run_command(command: str, session: str | None = None, timeout: int = 30,
+                      sudo: bool = False) -> str:
+    """EXECUTE one shell command line in an open Termius tab and return its OUTPUT and
+    its EXIT CODE (`exit=N`). The command text is not echoed back, so there is no need
+    to add `; echo RC=$?` or a success marker yourself.
+    `sudo=true` runs it as root: Termius types its own saved password for the host, which
+    is never read by this server and never returned. A prompt it cannot answer is
+    interrupted rather than left hanging.
+    Still running or waiting for input at `timeout`: returns what it has with a status.
+    The tab must be claimed by this session first (claim_terminal / connect_host).
+    For a whole script or a file, use run_script / put_file instead of pasting one line."""
     if "\n" in command or "\r" in command:
-        raise ValueError("one command per call (no newlines)")
+        raise ValueError("one command per call (no newlines); use run_script for a script")
     timeout = max(1, min(timeout, 600))
     async with Page() as p:
         s = await _resolve(p, session, strict=True)
         async with _tab_lock(s):
             _require_claim(s)
-            status, last, prompt = await _run_locked(p, s, command, timeout)
+            out = await _exec(p, s, command, timeout, sudo=sudo)
             _touch_claim(s)        # a long command must not leave the claim looking idle
-
-    body = list(last or [])
-    if status == "done" and body:
-        body = body[:-1]            # drop the fresh prompt
-    header = f"[{s['name']}] $ {command}"
-    if status != "done":
-        header += f"\n[status: {status} — the command has NOT necessarily finished]"
-    return header + "\n" + (_cap(body, MAX_LINES) if body else "(no output)")
+    return _fmt_result(s["name"], out, MAX_LINES)
 
 
 if __name__ == "__main__":
