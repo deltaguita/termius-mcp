@@ -270,6 +270,17 @@ def test_a_step_whose_marker_never_came_back_is_a_failure_not_a_pass(sh, tmp_pat
         run(server.put_file(str(tmp_path / "f"), content="x", session=TAB, timeout=10))
 
 
+def test_a_step_that_is_done_but_carries_no_code_is_a_failure(sh, monkeypatch):
+    """L5: `done` with rc None must not pass. The marker-based _exec makes this nearly
+    unreachable, which is exactly why the old test (no marker requested) never exercised
+    it -- it failed earlier, on status, and would still pass if rc None were accepted."""
+    async def fake_exec(p, s, command, timeout, sudo=False):
+        return {"status": "done", "rc": None, "body": ["x"]}
+    monkeypatch.setattr(server, "_exec", fake_exec)
+    with pytest.raises(RuntimeError, match="none came back"):
+        run(server._step(None, {"id": "t", "name": "t"}, "true", 5, "testing"))
+
+
 @pytest.mark.parametrize("kwargs", [
     {"remote_path": "/tmp/a\nrm -rf /", "content": "x"},
     {"remote_path": "/tmp/a", "content": "x", "mode": "755\nid"},

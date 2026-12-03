@@ -22,7 +22,7 @@ This is a larger exposure than anything the agent itself can do.
 | Another local user reading the marker and forging the prompt | The marker goes in `SUDO_PROMPT`, not in `sudo -p`: a setuid binary's environment is not readable by other accounts, while its argv is |
 | A wrong password retried until the account locks out | Typed once per call, and a host that refused it is skipped for the rest of a `repeat` run, matched on a case-folded label |
 | A prompt this server did not create left waiting for the next command | PAM's own prompt or an OTP request is not answered and not left armed either: the line is interrupted and the call fails |
-| A command reported as finished while it still has the terminal | Finished means the exit-code marker came back; a prompt on screen is not proof, and a continuation prompt is not read as a prompt at all |
+| A command reported as finished while it still has the terminal | Finished means the exit-code marker came back; a prompt on screen is not proof. A command that does not finish blocks the tab, and every input tool refuses it until ctrl-c is seen to restore a clean prompt |
 | One host's password typed at another host's prompt | The bridge matches the saved host on `local_id` only, and refuses when that record has no password of its own |
 | Agent connects to a host of its own choosing | `connect_host` and `run_on_host` open connections, but only to hosts already saved in Termius, with Termius' own credentials; `TERMIUS_CONNECT_ALLOW` narrows that to a list you set |
 | Two agents typing into one tab at the same instant | Per-tab cross-process lock; second caller refused |
@@ -44,15 +44,17 @@ This is a larger exposure than anything the agent itself can do.
 - **A human typing in Termius.** Claims and locks only serialise MCP callers. If you type into a
   claimed tab, your keystrokes mix with the agent's. The prompt check catches half-typed text,
   but not a command you submit at the same moment.
-- **Prompt detection is a heuristic.** `run_command` types only when (1) the cursor sits right
+- **Prompt detection is a heuristic, and it is not the safety boundary.** `run_command` types only when (1) the cursor sits right
   after a prompt symbol plus a space (`$ # % > ❯`, or the oh-my-zsh default) with nothing to its
   right, and (2) the screen has not changed for 0.3 s. Output such as `Downloading... 45%`
   fails the first test (no space after the symbol); a live progress bar fails the second. It is
   still a guess about the foreground process: a program that parks the cursor after `> ` or `$ `
   and stays silent (a Python or SQL REPL, `read -p "x> "`) is mistaken for a shell prompt, so
-  the next `run_command` would type into it. Prompts that do not end in those symbols (or that
-  end without a trailing space) are refused, which is safe but unusable. Read the screen after
-  a `timeout` status, and interrupt with `send_key('ctrl-c')` before reusing the tab.
+  one command can be typed into it. What stops the *next* command is the blocked-tab state: a
+  call that does not return to its exit-code marker blocks the tab, and only a ctrl-c that
+  restores a clean, unchanged prompt unblocks it. A misread prompt therefore costs one
+  timed-out command, not a command executed in the wrong place. Prompts that do not end in
+  those symbols (or that end without a trailing space) are refused, which is safe but unusable.
 - **Claim owner = server process.** If a client runs several agent sessions through one server
   process, they share claims. If a process id is reused by the OS after a crash, a stale claim can
   look alive until the 15-minute idle limit.

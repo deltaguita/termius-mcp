@@ -61,6 +61,16 @@ def test_a_failing_host_does_not_stop_the_others(rb):
     assert rb.connect_calls == ["web-1", "db-1"]
 
 
+def test_a_blocked_tab_fails_only_its_own_host(rb):
+    run(server.run_on_host(["web-1"], "uptime", timeout=5))
+    tab = opened(rb, "web-1")[0]
+    server._mark_dirty(tab.id, "left by a timed-out command")
+    out = run(server.run_on_host(["web-1", "db-1"], "uptime", timeout=5))
+    assert "1 ok, 1 failed" in out
+    assert "=== web-1 FAILED: tab web-1 is blocked" in out
+    assert "up 7 days" in out                               # db-1 still ran
+
+
 def test_keep_leaves_the_tabs_claimed_for_follow_up(rb):
     out = run(server.run_on_host(["web-1"], "uptime", timeout=5, keep=True))
     assert "tabs left claimed" in out

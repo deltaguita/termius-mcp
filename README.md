@@ -90,7 +90,8 @@ tools and claims always require it**.
 `run_command` reports the exit code as `exit=N`. When the command has not finished by `timeout`
 (`timeout`) or looks like it is waiting for input (`waiting-for-input`, e.g. a password prompt it
 did not create), there is no exit code yet and it returns `exit=?` with that status; follow up with
-`read_terminal` and `send_key`.
+`read_terminal` and `send_key`. A command that did not finish also blocks the tab: the next
+input call is refused until `send_key('ctrl-c')` has been seen to bring back a clean prompt.
 
 ## Input safety model
 
@@ -108,17 +109,20 @@ call and **nothing is typed**.
    the screen must stay unchanged for 0.3 s. If a command is still running, text is already
    typed, or a program is drawing (`Downloading... 45%`), the call is refused: keystrokes would
    otherwise land in the running program's stdin and be executed later at an unpredictable moment.
-   The same cursor check decides when a command has finished.
+   This check only decides when it is safe to type; a command counts as finished when its
+   exit-code marker comes back, not when a prompt is on screen.
 6. **Echo check** (`run_command` only). The command is typed first and sent with Enter only
    after the echo has stopped changing; if it never settles, the line is cleared (ctrl-u) and nothing runs.
-7. **Completeness check** (`run_command` and `run_on_host`). A command the shell could not finish
-   on its own is refused before anything is typed: a trailing `|`, `&&` or `||`, an unbalanced
-   quote or escape, a heredoc, an unclosed `$(`, backtick or `{`, a compound command with no
-   `fi` / `done` / `esac`, or one ending on `then` / `do` / `in`. Each of those leaves the shell
-   at a continuation prompt, and the next command would be typed into it. A comment is refused
-   too: it swallows the exit-code marker, which is the only evidence the command finished. The
-   check reads the command with quoted spans blanked out, so `grep '<<' f`, `awk '{print $1}'`
-   and `echo '# x'` are ordinary commands.
+7. **Completeness check** (`run_command` and `run_on_host`). Only the unambiguous cases are
+   refused before anything is typed: an unbalanced quote or escape, a trailing `|`, `&&`,
+   `||`, `|&`, `<&`, `>>&`, `>&`, `&>` or `&>>`, and a `#` comment at the start of a word, which
+   would swallow the exit-code marker. Everything else is left to the shell.
+8. **Blocked tab.** A command that has not come back to its marker by `timeout`, or that is
+   waiting for input, leaves the tab blocked. Every input tool refuses a blocked tab,
+   including one blocked by another session, and only `send_key('ctrl-c')` is accepted. It
+   unblocks only if the interrupt really returns the tab to a clean, unchanged prompt;
+   otherwise it stays blocked. This, not a model of shell grammar, is what keeps the next
+   command out of a continuation prompt or a program that is still running.
 
 ### sudo
 
@@ -253,9 +257,9 @@ uv run --script tests/smoke_live.py "Local Terminal"
 |---|---|
 | `tests/test_filters.py` | ANSI stripping, blank-run collapsing, head/tail capping, prompt and cursor-position detection, key table |
 | `tests/test_claims_and_locks.py` | Claim ownership, dead owner, idle expiry, corrupt claim file, cross-process lock, lock released on crash, lock directory permissions |
-| `tests/test_tools.py` | Every input tool refused without a claim and nothing typed; target resolution and the capped wrong-id hint; `run_command` returning the exit code without the command text, a per-call marker, output that prints a marker-shaped line, a command the shell could not finish refused before anything is typed, continuation prompts not read as idle shells, a comment that swallows the marker still finishing at once, a stalled progress line not mistaken for completion; sudo validated in a command of its own with the marker out of argv, a prompt that merely ends with the marker left alone, a rejected password not retyped, a host with no saved password interrupted, and the password absent from everything the server typed or returned; claim not stolen when a command outlives its claim |
+| `tests/test_tools.py` | Every input tool refused without a claim and nothing typed; target resolution and the capped wrong-id hint; `run_command` returning the exit code without the command text, a per-call marker, output that prints a marker-shaped line, the unambiguous incomplete commands refused before anything is typed, a command that does not finish blocking the tab and only a ctrl-c that restores a clean prompt unblocking it, continuation prompts not read as idle shells, a comment that swallows the marker refused, a stalled progress line not mistaken for completion; sudo validated in a command of its own with the marker out of argv, a prompt that merely ends with the marker left alone, a rejected password not retyped, a host with no saved password interrupted, and the password absent from everything the server typed or returned; claim not stolen when a command outlives its claim |
 | `tests/test_connect.py` | `connect_host`: reuses a tab this session opened itself (registry), never a human-opened tab, another session's tab or one claimed elsewhere, `list_terminal_sessions` shows who opened a tab, `new_tab` always opens, opens and claims only the new tab, unknown/duplicate labels and allow-list refused before anything opens, dry run opens nothing, several windows refused, no-new-tab / ambiguous tabs not claimed, a tab opened earlier by a human never taken; the host probe across four shells and three release files; a failed connect classified per layer, and an empty tab read as dropped packets rather than sent to `read_terminal` |
-| `tests/test_run_on_host.py` | One call covering several hosts in order and never in parallel, one host failing without stopping the rest, tabs reused on a second round, `repeat`/`interval` rounds and their single sleep, `keep` leaving claims in place, a claim the caller already held not released, a host that refused sudo skipped for the remaining rounds |
+| `tests/test_run_on_host.py` | One call covering several hosts in order and never in parallel, one host failing without stopping the rest, a blocked tab failing only its own host, tabs reused on a second round, `repeat`/`interval` rounds and their single sleep, `keep` leaving claims in place, a claim the caller already held not released, a host that refused sudo skipped for the remaining rounds |
 | `tests/test_files.py` | `put_file` / `get_file` / `run_script` against a tab whose commands really run through `/bin/sh`, exit-code suffix included: a payload with quotes, `$VAR`, backticks, CJK and emoji returned byte for byte, md5 compared on both sides with a `command -v md5sum` branch, a same-length corruption and a truncated download refused, a growing log still checksumming, destination and staging file created 0600 and an explicit `mode` still applied, nothing left in `/tmp` when an upload fails, a step with no exit code treated as a failure, newlines refused in every parameter |
 | `tests/test_hygiene.py` | Markers written 0600 by an atomic write, markers of vanished tabs swept, a `.lock` someone still holds never deleted, a live session's claim never collected and a dead owner's still collected, nothing swept at all while a second Termius window hides part of the tab list, `claims.mutex` and `connect.lock` untouched |
 | `tests/test_multi_window.py` | Window counting and selection, input/claims refused with several windows, partial-view warning on reads |

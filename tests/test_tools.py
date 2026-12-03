@@ -179,19 +179,32 @@ def test_run_command_reports_a_failing_exit_code(bridge, term):
     assert run(server.run_command("false", LOCAL, timeout=5)) == f"[{LOCAL}] exit=1\n(no output)"
 
 
-@pytest.mark.parametrize("bad", ["ls -l |", "make all &&", "echo a \\", "cat <<EOF",
+@pytest.mark.parametrize("bad", ["ls -l |", "make all &&", "echo x ||", "echo a \\",
                                  "echo 'oops", 'grep "x',
-                                 "if true; then echo x", "for i in 1 2; do echo $i",
-                                 "while :; do", "echo $(date", "echo `date",
-                                 "f() { echo hi"])
+                                 "echo x |&", "echo x >>&", "echo x <&", "echo x &>",
+                                 "echo x &>>"])
 def test_a_command_the_shell_could_not_finish_is_refused(bridge, term, bad):
-    """These leave the shell in a continuation prompt. It looks like an idle prompt, so
-    the call would be reported as finished and the NEXT command would be typed into the
-    continuation and run as something nobody asked for."""
+    """Only the unambiguous ones are refused before typing: an unclosed quote or escape,
+    a trailing pipeline/AND operator, or a tail that would make the exit-code marker part
+    of a pipeline (`|&`) or leave a redirection without a target. Everything else is left
+    to the shell; if it does not finish, the tab is blocked until ctrl-c."""
     claim()
     with pytest.raises(ValueError):
         run(server.run_command(bad, LOCAL, timeout=5))
     assert term.sent == []                          # refused before anything was typed
+
+
+@pytest.mark.parametrize("cmd", ["cat <<EOF", "if true; then echo x",
+                                 "for i in 1 2; do echo $i", "while :; do",
+                                 "echo $(date", "echo `date", "f() { echo hi",
+                                 "echo in", "echo log in", "echo {", "echo $((1<<2))"])
+def test_a_command_that_may_not_finish_is_left_to_the_shell(bridge, term, cmd):
+    """These used to be rejected by a model of shell grammar, which also rejected valid
+    commands (`echo in`, `echo {`, arithmetic `<<`). The marker decides now: if the shell
+    waits for more, the call times out and the tab is blocked until ctrl-c."""
+    claim()
+    run(server.run_command(cmd, LOCAL, timeout=5))
+    assert term.ran == [cmd]
 
 
 def test_a_background_command_still_reports_a_code(bridge, term):
@@ -214,7 +227,9 @@ def test_a_comment_that_would_swallow_the_marker_is_refused(bridge, term, bad):
     assert term.sent == []
 
 
-@pytest.mark.parametrize("fine", ["echo '# not a comment'", "echo a#b", "grep '#' f"])
+@pytest.mark.parametrize("fine", ["echo '# not a comment'", "echo a#b", "grep '#' f",
+                                 "echo \"foo # bar\"", "echo \"foo\"#bar",
+                                 "echo foo\\;#bar", "echo ${x#pat}"])
 def test_a_hash_that_is_not_a_comment_still_runs(bridge, term, fine):
     claim()
     run(server.run_command(fine, LOCAL, timeout=5))
@@ -241,7 +256,7 @@ def test_a_trailing_semicolon_is_dropped_rather_than_doubled(bridge, term):
 
 
 @pytest.mark.parametrize("ps2", ["quote> ", "dquote> ", "heredoc> ", "pipe> ", "cmdand> ",
-                                 "> "])
+                                 "> ", ">>> ", ">> ", "continue> "])
 def test_a_continuation_prompt_is_not_an_idle_shell(ps2):
     """zsh names its continuation prompt after what it is waiting for; bash and sh just
     print "> ". Each one ends in "> " like a real prompt, and a real PS1 carries
@@ -577,6 +592,113 @@ def test_send_key_sends_the_control_sequence(bridge, term):
     claim()
     run(server.send_key("CTRL-C", LOCAL))
     assert term.sent == ["\x03"]
+
+
+# ---- dirty tabs -----------------------------------------------------------
+
+def _never_finishes(term):
+    """A command that runs and never prints its marker or returns to a prompt."""
+    def execute(cmd, mark):
+        term.ran.append(cmd)
+        term.lines.append("still working")
+    term._execute = execute
+
+
+def test_a_command_that_does_not_finish_blocks_the_tab(bridge, term):
+    claim()
+    _never_finishes(term)
+    out = run(server.run_command("sleep 99", LOCAL, timeout=1))
+    assert "status=timeout" in out and "blocked" in out
+    assert server._dirty_reason(term.id)
+    with pytest.raises(RuntimeError, match="blocked"):
+        run(server.run_command("echo next", LOCAL, timeout=1))
+    assert term.ran == ["sleep 99"]             # nothing typed into the running program
+
+
+def test_a_command_that_prints_the_prompt_and_keeps_running_blocks_the_tab(bridge, term):
+    """`printf "$PS1"; sleep 3` looks exactly like an idle shell. The marker is the only
+    proof the command finished, so this times out and blocks the tab."""
+    claim()
+
+    def spoof(cmd, mark):
+        term.ran.append(cmd)
+        term.lines.append(term.prompt + " ")
+    term._execute = spoof
+    out = run(server.run_command("printf '$PS1'; sleep 3", LOCAL, timeout=1))
+    assert "status=timeout" in out
+    assert server._dirty_reason(term.id)
+    with pytest.raises(RuntimeError, match="blocked"):
+        run(server.run_command("echo next", LOCAL, timeout=1))
+
+
+def test_a_command_left_at_a_continuation_prompt_blocks_the_tab(bridge, term):
+    claim()
+
+    def cont(cmd, mark):
+        term.ran.append(cmd)
+        term.lines.append(">>> ")
+    term._execute = cont
+    out = run(server.run_command("if true; then echo x", LOCAL, timeout=1))
+    assert "status=timeout" in out
+    assert server._dirty_reason(term.id)
+
+
+def test_a_blocked_tab_refuses_text_and_other_keys_but_not_reading(bridge, term):
+    claim()
+    server._mark_dirty(term.id, "left by another session")
+    with pytest.raises(RuntimeError, match="blocked"):
+        run(server.send_text("ls", LOCAL))
+    with pytest.raises(RuntimeError, match="blocked"):
+        run(server.send_key("enter", LOCAL))
+    assert term.sent == []
+    assert LOCAL in run(server.read_terminal(LOCAL))
+
+
+def test_ctrl_c_unblocks_a_tab_that_is_back_at_a_prompt(bridge, term):
+    claim()
+    server._mark_dirty(term.id, "test")
+    out = run(server.send_key("ctrl-c", LOCAL))
+    assert "unblocked" in out
+    assert server._dirty_reason(term.id) is None
+    run(server.run_command("echo ok", LOCAL, timeout=5))
+    assert term.ran == ["echo ok"]
+
+
+def test_ctrl_c_that_does_not_restore_a_prompt_keeps_the_tab_blocked(bridge, term):
+    claim()
+    server._mark_dirty(term.id, "test")
+    term.busy = True                            # the interrupt did not bring a prompt back
+    out = run(server.send_key("ctrl-c", LOCAL))
+    assert "still blocked" in out
+    assert server._dirty_reason(term.id)
+
+
+def test_a_sudo_prompt_we_cannot_answer_blocks_the_tab(bridge, term):
+    term.sudo = "pam"                           # PAM's own prompt, not our marker
+    claim()
+    with pytest.raises(RuntimeError, match="could not be authorised"):
+        run(server.run_command("id -un", LOCAL, timeout=1, sudo=True))
+    assert server._dirty_reason(term.id)
+
+
+def test_the_dirty_marker_is_swept_when_the_tab_is_gone(bridge, term):
+    server._mark_dirty(term.id, "test")
+    assert server._dirty_path(term.id).exists()
+    server._sweep_markers([])                   # Termius has no tabs any more
+    assert server._dirty_reason(term.id) is None
+
+
+def test_the_connect_probe_does_not_type_into_a_blocked_tab(bridge, term):
+    server._mark_dirty(term.id, "test")
+
+    async def probe():
+        async with server.Page() as p:
+            s = await server._resolve(p, LOCAL, strict=True)
+            return await server._probe_host(p, s)
+
+    facts, err = run(probe())
+    assert facts is None and "blocked" in err
+    assert term.sent == []
 
 
 # ---- read_terminal ----------------------------------------------------------

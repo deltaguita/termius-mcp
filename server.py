@@ -50,15 +50,15 @@ PROMPT_OMZ = re.compile(r"^➜ +\S+( git:\([^)]*\))?( ✗)?$")
 # Each one ends in "> " and would otherwise read as an idle shell.
 PROMPT_PS2 = re.compile(r"^(quote|dquote|bquote|heredoc(\s+\S+)?|pipe|cmdand|cmdor|cursh"
                         r"|array|math|subst|else|then|do|if|while|for|case|select|repeat"
-                        r"|until|func|brace)>\s*$")
+                        r"|until|func|brace|continue)>\s*$")
 
 
 def _is_prompt(line: str) -> bool:
-    # A line that is nothing but "> " is bash's and sh's continuation prompt. A real PS1
+    # A line that is nothing but ">"s is bash's and sh's continuation prompt. A real PS1
     # carries something of its own (a user, a host, a path), so this costs nothing and
     # keeps the next command out of an unfinished one.
     stripped = line.strip() if line else ""
-    if not line or stripped == ">" or PROMPT_PS2.match(stripped):
+    if not line or re.fullmatch(r">+", stripped) or PROMPT_PS2.match(stripped):
         return False
     return bool(PROMPT_TAIL.search(line) or PROMPT_OMZ.match(line))
 
@@ -404,6 +404,46 @@ def _read_opened(tab_id: str) -> dict | None:
         return None
 
 
+# ---------- dirty tabs ------------------------------------------------------
+# A command that did not come back to a marker leaves the tab in an unknown state: the
+# shell may be at a continuation prompt, a program may still own the foreground, or the
+# marker may simply have been swallowed by a comment. The next line typed into that tab
+# can run somewhere nobody meant it to, so the tab is blocked until a human-visible
+# interrupt (ctrl-c) is seen to return it to a clean prompt. The marker is a file, not
+# process memory, because every KiroCrew session has its own MCP process and a tab is
+# reused across them.
+def _dirty_path(tab_id: str) -> Path:
+    return LOCK_DIR / (re.sub(r"[^A-Za-z0-9_-]", "_", tab_id) + ".dirty")
+
+
+def _mark_dirty(tab_id: str, reason: str) -> None:
+    LOCK_DIR.mkdir(mode=0o700, exist_ok=True)
+    _write_json(_dirty_path(tab_id), {"reason": reason, "at": time.time()}, ".dtmp")
+
+
+def _dirty_reason(tab_id: str) -> str | None:
+    try:
+        return json.loads(_dirty_path(tab_id).read_text()).get("reason")
+    except (FileNotFoundError, ValueError, AttributeError):
+        return None
+
+
+def _clear_dirty(tab_id: str) -> None:
+    _dirty_path(tab_id).unlink(missing_ok=True)
+
+
+def _dirty_message(s: dict, reason: str) -> str:
+    return (f"tab {s['name']} is blocked: {reason}. Nothing was typed. Send "
+            f"send_key('ctrl-c', session='{s['id'][:8]}') to interrupt it; the tab "
+            "becomes usable again once it is back at a clean prompt.")
+
+
+def _raise_if_dirty(s: dict) -> None:
+    reason = _dirty_reason(s["id"])
+    if reason:
+        raise RuntimeError(_dirty_message(s, reason))
+
+
 def _mine(c: dict | None) -> bool:
     return bool(c) and c.get("token") == OWNER["token"]
 
@@ -463,7 +503,7 @@ def _sweep_markers(sessions: list[dict], partial: bool = False) -> None:
     try:
         live = {s["id"] for s in sessions}
         stale = [f for f in LOCK_DIR.iterdir()
-                 if f.suffix in (".opened", ".claim", ".lock")
+                 if f.suffix in (".opened", ".claim", ".lock", ".dirty")
                  and TAB_STEM.match(f.stem) and f.stem not in live]
     except OSError:
         return
@@ -644,6 +684,9 @@ async def _probe_host(p: Page, s: dict) -> tuple[dict | None, str | None]:
     worked must not be reported as failed because the probe was not, and the caller
     still gets the tab id either way. The error is returned, not swallowed."""
     try:
+        reason = _dirty_reason(s["id"])
+        if reason:
+            return None, f"tab is blocked: {reason}"
         for _ in range(PROBE_PROMPT_TRIES):
             if _at_prompt(await p.call("read", s["id"])):
                 break
@@ -999,7 +1042,10 @@ async def _step(p: Page, s: dict, command: str, timeout: int, what: str) -> dict
     if out["status"] != "done" or out["rc"] != 0:
         tail = " / ".join(out["body"][-3:]) or "(no output)"
         rc = "none came back" if out["rc"] is None else out["rc"]
-        raise RuntimeError(f"{what} failed (exit={rc}, status={out['status']}): {tail}")
+        blocked = "; the tab is blocked until send_key('ctrl-c')" \
+            if out["status"] != "done" else ""
+        raise RuntimeError(f"{what} failed (exit={rc}, status={out['status']}): {tail}"
+                           + blocked)
     return out
 
 
@@ -1026,8 +1072,10 @@ async def _put_bytes(p: Page, s: dict, data: bytes, remote: str, timeout: int) -
         out = await _step(p, s, MD5.format(src=q), timeout, "checksumming on the host")
     finally:
         # From the first chunk on, so a failure half way does not leave the payload
-        # sitting in /tmp on the host.
-        await _exec(p, s, f"rm -f {qs}", timeout)
+        # sitting in /tmp on the host. A blocked tab is not typed into: the staging file
+        # stays there instead, and the caller is told the tab needs ctrl-c.
+        with contextlib.suppress(Exception):
+            await _exec(p, s, f"rm -f {qs}", timeout)
     remote_md5 = (out["body"][-1].split()[0] if out["body"] else "")
     local_md5 = hashlib.md5(data).hexdigest()
     if remote_md5 != local_md5:
@@ -1312,6 +1360,7 @@ async def send_text(text: str, session: str | None = None) -> str:
         s = await _resolve(p, session, strict=True)
         async with _tab_lock(s):
             _require_claim(s)
+            _raise_if_dirty(s)
             await p.call("input", s["id"], text)
             await asyncio.sleep(0.3)
             data = await p.call("read", s["id"])
@@ -1321,18 +1370,35 @@ async def send_text(text: str, session: str | None = None) -> str:
 @mcp.tool(annotations=TYPE)
 async def send_key(key: str, session: str | None = None) -> str:
     """Send one control key: enter, tab, esc, backspace, ctrl-c, ctrl-d, ctrl-u, ctrl-l,
-    ctrl-z, ctrl-r, up, down, left, right, q, y, n. Note 'enter' submits whatever is typed."""
-    seq = KEYS.get(key.lower())
+    ctrl-z, ctrl-r, up, down, left, right, q, y, n. Note 'enter' submits whatever is typed.
+
+    A blocked tab accepts only ctrl-c, and only stays unblocked if the interrupt really
+    brought back a clean prompt."""
+    key = key.lower()
+    seq = KEYS.get(key)
     if seq is None:
         raise ValueError(f"unknown key {key!r}; one of: {', '.join(KEYS)}")
     async with Page() as p:
         s = await _resolve(p, session, strict=True)
         async with _tab_lock(s):
             _require_claim(s)
+            reason = _dirty_reason(s["id"])
+            if reason and key != "ctrl-c":
+                raise RuntimeError(_dirty_message(s, reason))
             await p.call("input", s["id"], seq)
             await asyncio.sleep(0.4)
             data = await p.call("read", s["id"])
-    return f"[{s['name']}]\n" + "\n".join(_clean(data["lines"])[-5:])
+            note = ""
+            if reason and key == "ctrl-c":
+                await asyncio.sleep(SETTLE)
+                again = await p.call("read", s["id"])
+                if _at_prompt(again) and again["lines"] == data["lines"] \
+                        and again["cursor_row"] == data["cursor_row"]:
+                    _clear_dirty(s["id"])
+                    note = "\n(tab unblocked: back at a clean prompt)"
+                else:
+                    note = "\n(tab still blocked: not back at a clean prompt)"
+    return f"[{s['name']}]\n" + "\n".join(_clean(data["lines"])[-5:]) + note
 
 
 # ---------- exit codes and sudo --------------------------------------------
@@ -1354,91 +1420,59 @@ def _rc_re(mark: str) -> re.Pattern:
     return re.compile(rf"^{re.escape(mark)}=(-?\d+)$")
 
 
-# Shapes that leave the shell in a continuation (PS2) instead of running: the suffix
-# would become part of a heredoc or a string, the call would look finished, and the NEXT
-# command would be typed into the continuation and run as something nobody asked for.
 # A trailing backslash is not here: shlex already rejects a dangling escape, and it can
 # tell `echo foo\\` (complete, prints a backslash) from `echo foo\` (a continuation).
-OPEN_TAIL = ("|", "&&")
-# A compound command and the word that closes it.
-COMPOUND = {"if": "fi", "for": "done", "while": "done", "until": "done",
-            "case": "esac", "select": "done"}
-# A word that can only be followed by more of the command.
-DANGLING = {"then", "else", "elif", "do", "in", "{", "!", "&&", "||", "|"}
+# Tails that leave the shell waiting for more input, or that would make the exit-code
+# suffix part of a pipeline instead of the command which reports it. Everything else is
+# left to the shell on purpose: a command that cannot finish on its own (an unclosed
+# `if`, a heredoc) never prints the marker, so it times out, and a tab that did not
+# finish is blocked until ctrl-c (see _mark_dirty). Trying to recognise every piece of
+# shell grammar here only produced false refusals of valid commands.
+OPEN_TAIL = ("|", "||", "&&", "|&", "<&", ">>&", ">&", "&>", "&>>")
 
 
-def _unquoted(command: str) -> str:
-    """The command with everything inside quotes, and every escaped character, blanked
-    out. Not a shell parser: it only has to be right about which operators and brackets
-    are live, so that `awk '{print $1}'` does not read as an unclosed brace."""
-    out, quote, esc = [], None, False
+def _has_comment(command: str) -> bool:
+    """True when an unquoted, unescaped `#` starts a shell comment. Such a comment would
+    swallow the exit-code marker, and then a command that ran cannot be told from one
+    that never finished. Quotes and escapes are tracked only so a `#` inside them is
+    text: `echo "a # b"`, `echo a#b` and `echo foo\\;#bar` are not comments."""
+    quote, escaped, in_word = None, False, False
     for ch in command:
-        if esc:
-            out.append(" ")
-            esc = False
+        if escaped:
+            escaped, in_word = False, True
         elif ch == "\\" and quote != "'":
-            out.append(" ")
-            esc = True
+            escaped, in_word = True, True
         elif quote:
-            out.append(" ")
             if ch == quote:
                 quote = None
+            in_word = True
         elif ch in "'\"":
-            out.append(" ")
-            quote = ch
+            quote, in_word = ch, True
+        elif ch == "#" and not in_word:
+            return True
+        elif ch.isspace() or ch in ";|&()<>":
+            in_word = False
         else:
-            out.append(ch)
-    return "".join(out)
-
-
-HEREDOC = re.compile(r"(?<!<)<<(?!<)")  # `<<<` is a here-string: complete, not a heredoc
-COMMENT = re.compile(r"(?:^|\s)#")      # `#` only starts a comment at the start of a word
-
-
-def _incomplete(bare: str) -> str | None:
-    """Why the shell would wait for more of this command, or None if it would run it.
-    Takes the command with quoted spans already blanked out."""
-    if bare.count("`") % 2:
-        return "a backtick is still open"
-    for opener, closer, what in (("(", ")", "a `(` or `$(` is still open"),
-                                 ("{", "}", "a `{` is still open")):
-        if bare.count(opener) > bare.count(closer):
-            return what
-    words = bare.replace(";", " ").split()
-    if words:
-        if words[-1] in DANGLING:
-            return f"it ends on {words[-1]!r}"
-        closer = COMPOUND.get(words[0])
-        if closer and closer not in words:
-            return f"{words[0]!r} is never closed by {closer!r}"
-    return None
+            in_word = True
+    return False
 
 
 def _with_rc(command: str, mark: str) -> str:
-    """What to type so the shell reports the exit code. Refuses a command the shell could
-    not finish on its own, and one whose own comment would swallow the marker."""
+    """What to type so the shell reports the exit code. Only the checks that are exact
+    are made here; the rest is handled by requiring the marker before a call counts as
+    done, and by blocking the tab when it does not come back."""
     base = command.rstrip()
     try:
         shlex.split(command)
     except ValueError as e:                     # unbalanced quote, dangling backslash
         raise ValueError(f"this command is not complete ({e}), so the shell would wait for "
                          "the rest of it. Quote it fully, or use run_script.") from None
-    # Every test below reads the command with quoted spans and escaped characters blanked
-    # out, so `grep '<<' file`, `awk '{print $1}'` and `echo '# x'` are what they are.
-    # shlex cannot be used for this: in non-POSIX mode (the only one that keeps quotes)
-    # it does not handle a quote inside a word, and `cut -d' ' -f1` alone defeats it.
-    bare = _unquoted(command)
-    unfinished = (f"this command ends in {base[-2:].strip()!r}" if base.endswith(OPEN_TAIL)
-                  else _incomplete(bare))
-    if unfinished:
-        raise ValueError(f"{unfinished}, so the shell would sit in a continuation prompt "
-                         "waiting for the rest of it, and the next command would be typed "
-                         "into that. Send one complete command, or put the whole thing in "
-                         "run_script.")
-    if HEREDOC.search(bare):
-        raise ValueError("a heredoc leaves the shell in a continuation prompt; put the "
-                         "script in run_script, or the text in put_file, instead.")
-    if COMMENT.search(bare):
+    if base.endswith(OPEN_TAIL):
+        raise ValueError(f"this command ends in {base[-3:].strip()!r}, so the shell would "
+                         "wait for the rest of it, or the exit-code marker would become "
+                         "part of a pipeline. Send one complete command, or put the whole "
+                         "thing in run_script.")
+    if _has_comment(command):
         raise ValueError("a comment would swallow the exit-code marker, and then there is "
                          "no way to tell this command apart from one that never finished. "
                          "Drop the comment.")
@@ -1635,6 +1669,9 @@ async def _sudo_preauth(p: Page, s: dict, timeout: int) -> None:
         # prompt we did not create -- but leaving that prompt on screen means the next
         # run_command types a shell command into it, which is both a wasted login
         # attempt and a command going somewhere nobody meant it to go.
+        if out["status"] != "done":
+            _mark_dirty(s["id"], f"sudo authorisation did not finish "
+                                 f"(status={out['status']})")
         with contextlib.suppress(Exception):
             await p.call("input", s["id"], "\x03")
         tail = " / ".join(out["body"][-2:]) or "(no output)"
@@ -1646,18 +1683,29 @@ async def _sudo_preauth(p: Page, s: dict, timeout: int) -> None:
 
 
 async def _exec(p: Page, s: dict, command: str, timeout: int, sudo: bool = False) -> dict:
-    """One command line, as the caller or (sudo=True) as root."""
+    """One command line, as the caller or (sudo=True) as root.
+
+    A command that does not come back to its exit-code marker leaves the tab in an
+    unknown state, so it is blocked until ctrl-c is seen to restore a clean prompt. That
+    -- not a model of shell grammar -- is what keeps the next command out of a running
+    program or a continuation prompt."""
+    _raise_if_dirty(s)
     if not sudo:
-        return await _run_one(p, s, command, timeout)
-    await _sudo_preauth(p, s, timeout)
-    return await _run_one(p, s, _sudo_wrap(command), timeout)
+        out = await _run_one(p, s, command, timeout)
+    else:
+        await _sudo_preauth(p, s, timeout)
+        out = await _run_one(p, s, _sudo_wrap(command), timeout)
+    if out["status"] != "done":
+        _mark_dirty(s["id"], f"the last command did not finish (status={out['status']})")
+    return out
 
 
 def _rc_bit(out: dict) -> str:
     """The exit code and, when it did not finish, why."""
     bit = f" exit={out['rc']}" if out["rc"] is not None else " exit=?"
     if out["status"] != "done":
-        bit += f" status={out['status']} (NOT necessarily finished)"
+        bit += f" status={out['status']} (NOT necessarily finished; " \
+               "the tab is blocked until send_key('ctrl-c'))"
     elif out["rc"] is None:
         bit += " (no exit-code marker came back: a trailing comment or an interactive "\
                "program can swallow it)"

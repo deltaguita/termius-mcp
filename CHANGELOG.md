@@ -53,15 +53,22 @@
   returns `exit=?` with a status. The code comes from a `; printf '\nkcrc-<nonce>=%s\n' $?` suffix
   that is parsed out of the output again; the nonce is per call, so a command whose own output
   prints a marker-shaped line cannot be read as an exit code.
-- A command the shell could not finish on its own is refused instead of typed: one ending in `|`,
-  `&&` or `||`, an unbalanced quote or escape, a heredoc, an unclosed `$(`, backtick or `{`, a
-  compound command with no `fi` / `done` / `esac`, or one ending on a word like `then` or `do`.
-  All of them leave the shell in a continuation prompt, which passes every other test for an idle
-  prompt, so the call would be reported as finished and the next command would be typed into the
-  continuation and run as something nobody asked for. A comment is refused for a related reason:
-  it swallows the exit-code suffix, leaving no way to tell the command apart from one that never
-  finished. The checks read the command with quoted spans and escapes blanked out, so
-  `grep '<<' file`, `awk '{print $1}'`, `cat <<< 'x'` and `echo '# x'` are not affected.
+- A command the shell could not finish on its own is no longer recognised by a model of shell
+  grammar. Only the unambiguous cases are refused before anything is typed: one ending in `|`,
+  `&&`, `||`, `|&`, `<&`, `>>&`, `>&`, `&>` or `&>>`, an unbalanced quote or escape, and a comment at
+  the start of a word. `|&`, `<&` and `>>&` matter because the exit-code suffix would become
+  part of a pipeline or a redirection instead of reporting the command: `echo foo |&` used to
+  come back as a successful `exit=0`, and `echo foo >>&` created a file named `printf`.
+  Everything else is typed, and the safety boundary is the tab state rather than the command
+  text. A command that has not printed its exit-code marker by `timeout`, or that is waiting
+  for input, blocks the tab: `run_command`, `send_text` and `send_key` refuse it, including
+  from another session, and only `send_key('ctrl-c')` is accepted. The block lifts only when
+  the interrupt is seen to restore a clean, unchanged prompt. The marker is a 0600 file per
+  tab id, so it survives the MCP process and is swept when the tab closes. A command that
+  leaves the shell in a continuation prompt (`if true; then echo x`), prints the current PS1
+  and keeps running, or is a heredoc therefore costs one timed-out call and a ctrl-c, instead
+  of a command executed in the wrong place. Valid commands that the old grammar checks
+  refused -- `echo in`, `echo {`, `echo $((1<<2))`, `echo "foo"#bar` -- now run.
 - A command is only called finished when its exit-code marker comes back. A prompt on screen is
   not proof on its own: zsh's named continuation prompts (`quote> `, `heredoc> `) and the bare
   `> ` of bash and sh are no longer read as prompts, and a command that prints the current PS1
