@@ -19,12 +19,16 @@
 - `run_script(script | local_path, host | session, args, interpreter, sudo)`: uploads a multi-line
   script, runs it, removes it again, and returns its output and exit code. A `#!` line is honoured;
   otherwise `sh` runs it, or `interpreter` names one.
-- `sudo=true` on `run_command`, `run_on_host` and `run_script`: the command runs under
-  `sudo -p <per-call marker> -- sh -c`, and when that marker appears Termius types its own saved
-  password for the host inside its renderer. The password is never read by this server and never
-  returned. Only a prompt this server created is answered, never a program's own `Password:`. A
-  rejected password is not typed a second time (ctrl-c, then an error), and a host with no saved
-  password is interrupted instead of left hanging at the prompt.
+- `sudo=true` on `run_command`, `run_on_host` and `run_script`, in two steps. First
+  `SUDO_PROMPT=<per-call marker> sudo -v` on its own; when a line appears that IS that marker,
+  Termius types its own saved password for the host inside its renderer. Then the command runs
+  under `sudo -n -- sh -c`, which cannot prompt at all. The password is never read by this server
+  and never returned. The marker goes in the environment rather than in `sudo -p`, because argv is
+  readable by every local account and a program running under that sudo could otherwise print the
+  marker and be handed the password; validating first also means none of the caller's code is
+  running when the prompt is answered. A rejected password is not typed a second time (ctrl-c, then
+  an error), a host that refused it is skipped for the rest of a `repeat` run, and a host with no
+  saved password is interrupted instead of left hanging at the prompt.
 - `connect_host` probes a new tab and reports `os`, `kernel`, `arch`, `shell` and the iproute2
   version, so commands can be written for the userland that is really there (`probe=false` skips
   it). `/etc/os-release`, `/etc/redhat-release` and `uname` are tried in turn.
@@ -39,8 +43,33 @@
 ### Changed
 - `run_command` returns the command's exit code as `exit=N` and no longer repeats the command text
   back, so `; echo RC=$?` and success markers are unnecessary. A command that did not finish
-  returns `exit=?` with a status. The code comes from a `; printf '\nkcrc=%s\n' $?` suffix that is
-  parsed out of the output again.
+  returns `exit=?` with a status. The code comes from a `; printf '\nkcrc-<nonce>=%s\n' $?` suffix
+  that is parsed out of the output again; the nonce is per call, so a command whose own output
+  prints a marker-shaped line cannot be read as an exit code.
+- A command the shell could not finish on its own is refused instead of typed: one ending in `|`,
+  `&&`, `||` or `\`, an unbalanced quote, or a heredoc. All of them leave the shell in a
+  continuation prompt, which passes every other test for an idle prompt, so the call would be
+  reported as finished and the next command would be typed into the continuation and run as
+  something nobody asked for. zsh's named continuation prompts (`quote> `, `heredoc> `, ...) are
+  no longer read as prompts either, and a command is only called done on a prompt it recognises
+  by appearance if the exit-code marker is there too. A background `&` keeps working: the marker
+  follows it without the `;`.
+- Only a claim that the call itself created is released. `connect_host` followed by `run_on_host`
+  or `put_file(host=...)` on the same host used to leave the caller's own tab unclaimed, and
+  another session could take it in the gap.
+- `get_file` compares md5 as well as the byte count. base64 is decoded leniently, so a character
+  the terminal mangled was dropped silently and a same-length corruption read as a clean transfer.
+  Only the first `n` bytes are ever read and checksummed, so a file being appended to (any log)
+  no longer fails on the bytes that arrived in between.
+- A transfer step with no exit code is a failure rather than a pass: without one there is no
+  evidence it worked, and `chmod` failing used to be reported as `(mode 755)`.
+- Files are written under `umask 077` and a `mode` is applied after, so a payload is never briefly
+  world-readable on a host whose default umask is 022. `run_script`'s temp file and the base64
+  staging file are removed even when the upload fails.
+- `remote_path`, `mode`, `args` and `interpreter` reject newlines, as `run_command` already did.
+- Nothing is swept from the lock directory while more than one Termius main window is open: a tab
+  alive in the window this server cannot see is indistinguishable from a tab that is gone. A
+  `.claim` is only ever collected when it is this session's own or its owner is dead or idled out.
 - Marker files in the lock directory are created 0600 (`.opened` was 0644) by an atomic write, and
   markers for tabs Termius no longer has are swept on every connect. A `.lock` is deleted only when
   `flock` shows that nobody holds it.
@@ -60,6 +89,12 @@
 - `get_file` could decode a truncated download and return half a file that looked intact; the
   byte count is compared and invalid base64 is reported as such.
 - The per-tab row counter used by `new_only` grew without bound; it is swept with the markers.
+- `typeHostPassword` could type the password of a different saved host that happened to share a
+  label and address, including giving a key-only host the password of a root account; the saved
+  record is matched on `local_id` only, and a record with no password of its own is refused rather
+  than substituted.
+- Output read back from a two-line prompt (powerlevel10k, starship, Kali) is dropped with the
+  rest of the prompt, instead of reaching `put_file` as the host's md5 or `get_file` as its size.
 
 ## 0.3.0 - 2026-10-13
 

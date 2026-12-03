@@ -19,6 +19,7 @@ class ConnectBridge(FakeBridge):
         self.probe_out = probe_out              # what the probe command prints on a new tab
         self.term_outputs = term_outputs or {}  # command -> output, on every new tab
         self.banner = []                        # text already on a new tab (ssh's own errors)
+        self.sudo_mode = None                   # sudo state given to every new tab
         self.answered = []
         self.hosts = hosts
         self.connect_calls = []
@@ -61,6 +62,7 @@ class ConnectBridge(FakeBridge):
                     if self.probe_out is not None:
                         t.outputs[server.PROBE_CMD] = list(self.probe_out)
                     t.outputs.update(self.term_outputs)
+                    t.sudo = self.sudo_mode
                     t.lines[:0] = list(self.banner)
                     self.terms[t.id] = t
                     self._pending[t.id] = {"label": h["label"], "address": h["address"], "reads": 0}

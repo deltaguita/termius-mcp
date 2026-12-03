@@ -352,6 +352,34 @@ test('typeHostPassword refuses a key-only host instead of typing something wrong
   assert.deepEqual(t.inputs, []);
 });
 
+test('typeHostPassword never takes the password of a twin host record', () => {
+  // Two saved hosts, same label and address, different records: one logs in with a key,
+  // the other is a root account with a password. The key-only tab must get neither.
+  const keyOnly = { local_id: 'h3', label: 'db', address: '10.0.0.9',
+    ssh_config: { identity: { label: 'deploy', ssh_key: { label: 'k1' } } } };
+  const twin = { local_id: 'h4', label: 'db', address: '10.0.0.9',
+    ssh_config: { identity: { label: 'root-admin', password: 'ROOT-SECRET' } } };
+  const t = fakeTerminal([text('kcsudo-abc')]);
+  const kc = load({ terminals: { a: t }, sessions: [SESSION('a', { host: keyOnly })],
+    state: { entities: { hosts: [keyOnly, twin] } } });
+  assert.throws(() => kc.typeHostPassword('a'), /no password saved/);
+  assert.deepEqual(t.inputs, []);
+});
+
+test('typeHostPassword will not borrow an identity from a twin host record', () => {
+  // The dangerous shape of the fallback: the session's own copy carries no ssh_config at
+  // all, and a different saved host happens to share its label and address. Matching on
+  // anything but local_id hands this tab the other host's root password.
+  const bare = { local_id: 'h5', label: 'db', address: '10.0.0.9' };
+  const twin = { local_id: 'h6', label: 'db', address: '10.0.0.9',
+    ssh_config: { identity: { label: 'root-admin', password: 'ROOT-SECRET' } } };
+  const t = fakeTerminal([text('kcsudo-abc')]);
+  const kc = load({ terminals: { a: t }, sessions: [SESSION('a', { host: bare })],
+    state: { entities: { hosts: [bare, twin] } } });
+  assert.throws(() => kc.typeHostPassword('a'), /no identity/);
+  assert.deepEqual(t.inputs, []);
+});
+
 test('typeHostPassword refuses a local tab with no saved host', () => {
   const t = fakeTerminal([text('$ ')]);
   const kc = load({ terminals: { a: t }, sessions: [SESSION('a')] });

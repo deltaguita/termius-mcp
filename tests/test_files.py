@@ -6,6 +6,8 @@ not a model of a shell that could agree with a bug.
 """
 import hashlib
 import os
+import re
+from pathlib import Path
 
 import pytest
 
@@ -55,7 +57,7 @@ def test_put_file_chunks_a_payload_larger_than_one_typed_line(sh, tmp_path):
     body = "x" * (server.XFER_CHUNK * 3)
     run(server.put_file(str(dst), content=body, session=TAB, timeout=20))
     assert dst.read_text() == body
-    typed = [c for c in term(sh).ran if c.startswith("printf '%s'")]
+    typed = [c for c in term(sh).ran if "printf '%s'" in c]
     assert len(typed) >= 4 and sum(c.count(">>") for c in typed) == len(typed) - 1
 
 
@@ -147,9 +149,122 @@ def test_get_file_rejects_a_truncated_read_instead_of_returning_part(sh, tmp_pat
     # truncate the FILE, not the base64: GNU base64 wraps at 76 columns and BSD does not,
     # so cutting the encoded stream would mean something different on each platform
     monkeypatch.setattr(server, "B64_READ",
-                        "printf '{start}\\n'; head -c 64 {src} | base64; printf '{end}\\n'")
+                        "printf '{start}\\n'; {read} | head -c 40; printf '\\n{end}\\n'")
     with pytest.raises(RuntimeError, match="came back; treat this as a failed read"):
         run(server.get_file(str(src), session=TAB, max_bytes=100_000, timeout=20))
+
+
+def test_get_file_compares_md5_not_just_the_length(sh, tmp_path, monkeypatch):
+    """base64 is decoded with validate=False, so a character the terminal mangled is
+    dropped silently. A corruption that keeps the length has to be caught by a checksum,
+    which is what put_file already does."""
+    src = tmp_path / "same-length"
+    src.write_bytes(b"A" * 64)
+    monkeypatch.setattr(server, "B64_READ",                    # 64 B's instead of 64 A's
+                        "printf '{start}\\n'; printf 'B%.0s' $(seq 64) | base64; "
+                        "printf '{end}\\n'")
+    with pytest.raises(RuntimeError, match="does not match the host"):
+        run(server.get_file(str(src), session=TAB, max_bytes=1000, timeout=20))
+
+
+def test_get_file_checksums_the_first_n_bytes_so_a_growing_log_still_works(sh, tmp_path):
+    """A log is appended to between the size and the read. Only the first n bytes are
+    ever read or checksummed, so the bytes that arrived later cannot fail the transfer."""
+    src = tmp_path / "live.log"
+    src.write_text("first\n")
+    t = term(sh)
+    orig = t._submit
+
+    def grow(typed):
+        if "wc -c" in typed:
+            orig(typed)
+            with src.open("a") as f:
+                f.write("appended after the size was taken\n")
+            return
+        orig(typed)
+    t._submit = grow
+    out = run(server.get_file(str(src), session=TAB, max_bytes=1000, timeout=20))
+    assert "6 bytes" in out                                    # only "first\n" came back
+
+
+# ---- modes and leftovers ----------------------------------------------------
+
+def test_a_file_is_created_unreadable_to_other_accounts(sh, tmp_path):
+    """The payload may be a key or a config. The host's default umask is usually 022, so
+    the write has to narrow it; a `mode` the caller asked for is applied after."""
+    dst = tmp_path / "secret.conf"
+    run(server.put_file(str(dst), content="token=abc\n", session=TAB, timeout=10))
+    assert oct(dst.stat().st_mode & 0o777) == oct(0o600)
+
+
+def test_the_staging_file_is_not_readable_by_other_accounts_either(sh, tmp_path):
+    """The base64 staging file in /tmp holds the whole payload while the transfer runs."""
+    t = term(sh)
+    modes = []
+    orig = t._submit
+
+    def watch(typed):
+        orig(typed)
+        for m in re.findall(r"/tmp/\.kc-[0-9a-f]+\.b64", typed):
+            if Path(m).exists():
+                modes.append(oct(Path(m).stat().st_mode & 0o777))
+    t._submit = watch
+    run(server.put_file(str(tmp_path / "x"), content="payload here", session=TAB,
+                        timeout=10))
+    assert modes and set(modes) == {oct(0o600)}
+
+
+def test_an_explicit_mode_still_wins(sh, tmp_path):
+    dst = tmp_path / "hook.sh"
+    run(server.put_file(str(dst), content="#!/bin/sh\ntrue\n", session=TAB, mode="755",
+                        timeout=10))
+    assert oct(dst.stat().st_mode & 0o777) == oct(0o755)
+
+
+def _staged(b, suffix):
+    """The temp paths this call actually used, read back out of the commands it typed --
+    globbing /tmp would also find what an earlier run left there."""
+    return {m for c in b.terms[TAB].ran
+            for m in re.findall(r"/tmp/\.kc-[0-9a-f]+" + re.escape(suffix), c)}
+
+
+def test_a_failed_decode_leaves_no_payload_behind_on_the_host(sh, tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "B64_DEC", "false")
+    with pytest.raises(RuntimeError, match="decoding on the host failed"):
+        run(server.put_file(str(tmp_path / "x"), content="payload", session=TAB, timeout=10))
+    staged = _staged(sh, ".b64")
+    assert staged and not [f for f in staged if Path(f).exists()]
+
+
+def test_a_script_that_could_not_be_uploaded_is_not_left_on_the_host(sh, monkeypatch):
+    monkeypatch.setattr(server, "B64_DEC", "false")
+    with pytest.raises(RuntimeError):
+        run(server.run_script(script="#!/bin/sh\necho hi\n", session=TAB, timeout=10))
+    scripts = _staged(sh, ".sh")
+    assert scripts and not [f for f in scripts if Path(f).exists()]
+
+
+def test_a_step_with_no_exit_code_is_a_failure_not_a_pass(sh, tmp_path, monkeypatch):
+    """A trailing comment swallows the marker. Without a code there is no evidence the
+    step worked, and "md5 verified on both sides" would be a claim about nothing."""
+    monkeypatch.setattr(server, "MD5", "echo 0123456789abcdef0123456789abcdef #")
+    with pytest.raises(RuntimeError, match="none came back"):
+        run(server.put_file(str(tmp_path / "f"), content="x", session=TAB, timeout=10))
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"remote_path": "/tmp/a\nrm -rf /", "content": "x"},
+    {"remote_path": "/tmp/a", "content": "x", "mode": "755\nid"},
+])
+def test_put_file_refuses_a_newline_in_a_parameter(sh, kwargs):
+    with pytest.raises(ValueError, match="single line"):
+        run(server.put_file(session=TAB, **kwargs))
+
+
+@pytest.mark.parametrize("kwargs", [{"args": "a\nid"}, {"interpreter": "sh\nid"}])
+def test_run_script_refuses_a_newline_in_a_parameter(sh, kwargs):
+    with pytest.raises(ValueError, match="single line"):
+        run(server.run_script(script="echo hi\n", session=TAB, **kwargs))
 
 
 def test_the_md5_check_still_works_on_a_host_without_md5sum(tmp_path):

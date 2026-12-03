@@ -318,21 +318,26 @@
       if (!sess) throw new Error('no such session');
       const host = sess.host;
       if (!host) throw new Error('this tab has no saved host (local tab?), so there is no saved password');
-      // The session's host copy may be a plain redux object without the config getters;
-      // fall back to the Hosts entity, matched on local_id, then on label + address.
+      // The session's host copy may be a plain redux object without the config getters,
+      // so fall back to the Hosts entity -- but only to THE SAME record, matched on
+      // local_id. A second saved host sharing a label and address is a different entry
+      // with its own identity, and typing that one's password at this host's prompt
+      // sends one machine's credential to another.
       const cands = [host];
       try {
-        const same = state().entities.hosts.filter(h =>
-          (host.local_id && h.local_id === host.local_id)
-          || (String(h.label || '') === String(host.label || '')
-              && String(h.address || '') === String(host.address || '')));
-        for (const h of same) cands.push(h);
+        if (host.local_id) {
+          for (const h of state().entities.hosts) {
+            if (h !== host && h.local_id === host.local_id) cands.push(h);
+          }
+        }
       } catch (e) {}
+      // The first candidate that carries an identity settles it. Looking past it for one
+      // that happens to have a password is how a key-only host gets handed somebody
+      // else's: refuse instead, and let the human deal with it.
       let ident = null;
       for (const c of cands) {
         const i = identityOf(c && c.ssh_config);
-        if (i && i.password) { ident = i; break; }
-        if (i && !ident) ident = i;
+        if (i) { ident = i; break; }
       }
       if (!ident) throw new Error('no identity is attached to this host in Termius');
       if (!ident.password) throw new Error('Termius has no password saved for identity '

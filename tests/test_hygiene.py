@@ -51,6 +51,34 @@ def test_markers_of_tabs_termius_no_longer_has_are_removed(lockdir):
     assert not (lockdir / f"{GONE}.lock").exists()
 
 
+def test_the_sweep_never_takes_a_claim_another_live_session_holds(lockdir):
+    """A tab missing from the list this sweep ran against may simply have been claimed
+    since, by a session that is working in it right now."""
+    from conftest import foreign_claim
+    c = foreign_claim(GONE, pid=os.getpid())        # a live owner, not us
+    server._mark_opened(GONE)
+    server._sweep_markers([{"id": LIVE}])
+    assert server._claim_path(GONE).exists()
+    assert json.loads(server._claim_path(GONE).read_text())["token"] == c["token"]
+    assert not server._opened_path(GONE).exists()   # ours to clean, and cleaned
+
+
+def test_a_dead_owners_claim_is_still_collected(lockdir):
+    from conftest import foreign_claim
+    foreign_claim(GONE, pid=2 ** 22)                # a pid that cannot be running
+    server._sweep_markers([{"id": LIVE}])
+    assert not server._claim_path(GONE).exists()
+
+
+def test_nothing_is_swept_while_part_of_the_tab_list_is_invisible(lockdir):
+    """With a second Termius window open, a tab that is alive in the window this server
+    cannot see is indistinguishable from a tab that is gone."""
+    server._mark_opened(GONE)
+    server._write_claim(GONE)
+    server._sweep_markers([{"id": LIVE}], partial=True)
+    assert server._opened_path(GONE).exists() and server._claim_path(GONE).exists()
+
+
 def test_the_sweep_leaves_the_shared_lock_files_alone(lockdir):
     for name in ("claims.mutex", "connect.lock"):
         (lockdir / name).touch()

@@ -18,9 +18,11 @@ This is a larger exposure than anything the agent itself can do.
 |---|---|
 | Agent reads credentials | Bridge returns whitelisted fields only; tested with planted secrets |
 | Agent reads the host's password through `sudo=true` | Termius types it inside its own renderer; the bridge returns neither the password nor its length, and the server never holds it |
-| A command harvesting that password with a prompt of its own | Only a prompt carrying this call's random marker is answered; a program's own `Password:` is left alone |
-| A wrong password retried until the account locks out | Typed once; the line is interrupted with ctrl-c and the call fails |
-| Agent opens connections of its own | No such tool; it can only use tabs you opened and logged in |
+| A command harvesting that password with a prompt of its own | The password is answered during a `sudo -v` of its own, before the caller's command exists, and only for a line that IS this call's marker; the command itself then runs under `sudo -n`, which never prompts |
+| Another local user reading the marker and forging the prompt | The marker goes in `SUDO_PROMPT`, not in `sudo -p`: a setuid binary's environment is not readable by other accounts, while its argv is |
+| A wrong password retried until the account locks out | Typed once per call, and a host that refused it is skipped for the rest of a `repeat` run |
+| One host's password typed at another host's prompt | The bridge matches the saved host on `local_id` only, and refuses when that record has no password of its own |
+| Agent connects to a host of its own choosing | `connect_host` and `run_on_host` open connections, but only to hosts already saved in Termius, with Termius' own credentials; `TERMIUS_CONNECT_ALLOW` narrows that to a list you set |
 | Two agents typing into one tab at the same instant | Per-tab cross-process lock; second caller refused |
 | Another agent inserting a command between yours (`cd` then `rm`) | Exclusive claims; input refused unless the calling session owns the tab |
 | Typing into a program that is still running | `run_command` only sends when the cursor line is an empty prompt |
@@ -68,15 +70,19 @@ This is a larger exposure than anything the agent itself can do.
   password, not about what root then does. Keep the execute tools on manual approval.
 - **`connect_host` types a command of its own.** Before returning a newly opened tab it runs one
   read-only probe line (`/etc/os-release`, `/etc/redhat-release`, `uname`, `$SHELL`, `ss -V`) to report
-  the OS and userland. It is the only command this server sends that a caller did not ask for.
-  `probe=false` skips it.
+  the OS and userland. `probe=false` skips it. Two other things are typed that a caller did
+  not write: an exit-code suffix (`; printf '\nkcrc-<nonce>=%s\n' $?`) on every command, and
+  `sudo -v` ahead of a `sudo=true` call.
 - **File transfer goes through the terminal.** `put_file` and `run_script` type the payload as
   base64 into the shell, and `get_file` reads it back the same way, so the contents pass through
   the tab: they land in the scrollback, and in Termius' own session log if it is on. Moving a
-  secret this way leaves it there. The path is not restricted either, and with `sudo=true` a write
-  can land anywhere on the host. `run_script`'s temp file is created 0700 under `/tmp` and removed
-  afterwards; `get_file` writes into `TERMIUS_FILE_DIR` (directory 0700, files 0600) on this
-  machine, where it stays until you delete it.
+  secret this way leaves it there. The path is not restricted either: whatever the logged-in
+  account may write, `put_file` may overwrite, and `run_script(sudo=true)` runs as root. Files are
+  created under `umask 077` and a `mode` you ask for is applied after, so nothing is briefly
+  world-readable; `run_script`'s temp file and the base64 staging file are removed even when the
+  upload fails. `get_file` writes into `TERMIUS_FILE_DIR` (directory 0700, files 0600) on this
+  machine, where it stays until you delete it, under the remote file's own basename -- two hosts
+  with a file of the same name overwrite each other there.
 - **Termius internals.** `bridge.js` depends on Termius' React and xterm structure; an update can
   break it. Breakage shows up as errors (`terminal not found`, `Termius state store not found`),
   not as typing into the wrong place, because input is addressed by session id and verified

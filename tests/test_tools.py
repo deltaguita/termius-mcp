@@ -2,7 +2,7 @@
 import pytest
 
 import server
-from conftest import FakeBridge, FakeTerm, foreign_claim, run
+from conftest import FakeBridge, FakeTerm, _split_rc, foreign_claim, run
 
 LOCAL = "Local Terminal"
 WEB = "web-1"
@@ -140,7 +140,29 @@ def test_run_command_returns_output_and_exit_code_but_not_the_command(bridge, te
     out = run(server.run_command("echo hi", LOCAL, timeout=5))
     assert out == f"[{LOCAL}] exit=0\nhi"            # no "$ echo hi": sent once, paid once
     assert term.ran == ["echo hi"]
-    assert term.sent == ["echo hi" + server.RC_SUFFIX, "\r"]
+    cmd, mark = _split_rc(term.sent[0])
+    assert (cmd, term.sent[1]) == ("echo hi", "\r") and mark.startswith("kcrc-")
+
+
+def test_the_exit_code_marker_is_different_on_every_call(bridge, term):
+    """A fixed marker is a string the command's own output can print, and then a command
+    that never finished comes back with somebody else's exit code."""
+    claim()
+    marks = []
+    for _ in range(3):
+        term.sent.clear()
+        run(server.run_command("true", LOCAL, timeout=5))
+        marks.append(_split_rc(term.sent[0])[1])
+    assert len(set(marks)) == 3
+
+
+def test_output_that_prints_an_exit_code_marker_is_not_mistaken_for_one(bridge, term):
+    """A command echoing a marker-shaped line must not be read as its exit code."""
+    claim()
+    term.outputs["cat log"] = ["kcrc-deadbeef=0", "still running"]
+    term.rcs["cat log"] = 3
+    out = run(server.run_command("cat log", LOCAL, timeout=5))
+    assert "exit=3" in out and "kcrc-deadbeef=0" in out
 
 
 def test_run_command_reports_a_failing_exit_code(bridge, term):
@@ -150,13 +172,49 @@ def test_run_command_reports_a_failing_exit_code(bridge, term):
     assert run(server.run_command("false", LOCAL, timeout=5)) == f"[{LOCAL}] exit=1\n(no output)"
 
 
-def test_a_command_left_open_gets_no_exit_code_appended(bridge, term):
-    """`cmd &; printf ...` is a syntax error, so those are typed exactly as given."""
+@pytest.mark.parametrize("bad", ["ls -l |", "make all &&", "echo a \\", "cat <<EOF",
+                                 "echo 'oops", 'grep "x'])
+def test_a_command_the_shell_could_not_finish_is_refused(bridge, term, bad):
+    """These leave the shell in a continuation prompt. It looks like an idle prompt, so
+    the call would be reported as finished and the NEXT command would be typed into the
+    continuation and run as something nobody asked for."""
+    claim()
+    with pytest.raises(ValueError):
+        run(server.run_command(bad, LOCAL, timeout=5))
+    assert term.sent == []                          # refused before anything was typed
+
+
+def test_a_background_command_still_reports_a_code(bridge, term):
+    """`cmd &; printf ...` is a syntax error, so the marker follows `&` without the `;`."""
     term.outputs["sleep 5 &"] = []
     claim()
     out = run(server.run_command("sleep 5 &", LOCAL, timeout=5))
-    assert term.sent == ["sleep 5 &", "\r"]
-    assert "exit=?" in out
+    assert "exit=0" in out
+    assert _split_rc(term.sent[0])[0] == "sleep 5 &"
+
+
+def test_a_comment_that_swallows_the_marker_still_finishes_at_once(bridge, term):
+    """`ls # note` comments the suffix out, so no marker ever comes back. The shell's own
+    PS1 returning unchanged is proof enough; waiting out the whole timeout for a marker
+    that cannot arrive would be a regression."""
+    claim()
+
+    def no_marker(cmd, mark):
+        term.ran.append(cmd)
+        term.lines.append("out")
+        term.lines.append(term.prompt + " ")
+    term._execute = no_marker
+    out = run(server.run_command("ls # note", LOCAL, timeout=20))
+    assert "exit=?" in out and "no exit-code marker" in out
+    assert "status=" not in out and "out" in out
+
+
+@pytest.mark.parametrize("ps2", ["quote> ", "dquote> ", "heredoc> ", "pipe> ", "cmdand> "])
+def test_a_continuation_prompt_is_not_an_idle_shell(ps2):
+    """zsh names its continuation prompt after what it is waiting for, and each one ends
+    in "> " like a real prompt."""
+    assert not server._is_prompt(ps2.rstrip())
+    assert server._is_prompt("me@box %")
 
 
 def test_run_command_reports_no_output(bridge, term):
@@ -278,26 +336,76 @@ def test_finishing_a_command_never_steals_a_claim_taken_over_meanwhile(bridge, t
 
 # ---- sudo -------------------------------------------------------------------
 
-def test_sudo_runs_as_root_through_a_prompt_only_this_call_can_recognise(bridge, term):
+def test_sudo_validates_first_and_then_runs_the_command_as_root(bridge, term):
+    """Two commands: `sudo -v` with the prompt marker in SUDO_PROMPT, answered while
+    nothing of the caller's is running, then the command itself under `sudo -n`."""
     term.sudo = "ok"
     term.outputs["tail -1 /var/log/auth.log"] = ["Dec  3 03:44 sudo: sre-wells"]
     claim()
     out = run(server.run_command("tail -1 /var/log/auth.log", LOCAL, timeout=5, sudo=True))
     assert "Dec  3 03:44 sudo: sre-wells" in out and "exit=0" in out
-    assert term.ran == ["tail -1 /var/log/auth.log"]        # the whole line ran as root
+    assert term.ran[0].startswith("SUDO_PROMPT=") and term.ran[0].endswith("sudo -v")
+    assert term.ran[-1] == "tail -1 /var/log/auth.log"      # the whole line ran as root
     # the prompt sudo printed for us is not handed back as output
     assert "kcsudo-" not in out
 
 
-def test_the_password_is_never_in_what_is_sent_or_returned(bridge, term):
+def test_the_sudo_prompt_marker_is_never_put_in_argv(bridge, term):
+    """`sudo -p <marker>` is readable by every local user through ps / proc, and a
+    program running under that sudo could print the marker and be handed the password.
+    SUDO_PROMPT lives in the environment of a setuid binary instead."""
+    term.sudo = "ok"
+    claim()
+    run(server.run_command("id -u", LOCAL, timeout=5, sudo=True))
+    typed = " ".join(term.sent)                     # the literal text the server typed
+    assert "sudo -p" not in typed and "SUDO_PROMPT=" in typed
+    assert "sudo -n --" in typed
+
+
+def test_the_sudo_prompt_must_be_the_whole_line_not_just_its_end(bridge, term):
+    """The marker is not a secret. Anything that can print a line ending with it would
+    be handed the password if the test were `endswith`."""
+    term.sudo = "ok"
+    term.sudo_prompt_prefix = "Enter passphrase for /root/.ssh/id_rsa "
+    claim()
+    with pytest.raises(RuntimeError, match="could not be authorised"):
+        run(server.run_command("id -u", LOCAL, timeout=5, sudo=True))
+    assert term.renderer_typed == []                # nothing was typed at the fake prompt
+
+
+def test_a_line_from_the_command_that_ends_with_the_marker_gets_nothing(bridge, term):
+    """Even if the marker leaked, the caller's command runs under `sudo -n`, which never
+    prompts, and by then no marker is being watched for at all."""
+    term.sudo = "ok"
+    claim()
+    marks = []
+    orig = bridge._typeHostPassword
+
+    def record(tid):
+        marks.append(term.sudo_mark)
+        return orig(tid)
+    bridge._typeHostPassword = record
+
+    def forge_the_prompt(cmd, mark):
+        term.ran.append(cmd)
+        term.lines.append(f"Enter passphrase {marks[0]}")   # exactly the real marker
+        term._finish(mark, 0)
+    term._execute = forge_the_prompt
+    out = run(server.run_command("deploy.sh", LOCAL, timeout=5, sudo=True))
+    assert len(marks) == 1                          # only the validation step answered
+    assert term.renderer_typed == [bridge.password]
+    assert bridge.password not in out
+
+
+def test_the_password_is_never_typed_by_the_server_or_returned(bridge, term):
     term.sudo = "ok"
     term.outputs["id -u"] = ["0"]
     claim()
     out = run(server.run_command("id -u", LOCAL, timeout=5, sudo=True))
-    # the server types the command and Enter; the password is typed by the renderer
-    # itself (bridge typeHostPassword), so it is in neither the sent text nor the result
-    assert all("password" not in x.lower() for x in term.sent)
-    assert "0" in out
+    # the renderer types it inside Termius; the server types the command and Enter only
+    assert term.renderer_typed == [bridge.password]
+    assert all(bridge.password not in x for x in term.sent)
+    assert bridge.password not in out and "0" in out
 
 
 def test_a_host_with_no_saved_password_is_interrupted_not_left_hanging(bridge, term):
@@ -334,13 +442,13 @@ def test_sudo_does_not_answer_a_prompt_from_the_program_it_is_running(bridge, te
 
     reads = [0]
 
-    def inner_prompt(cmd, rc_wanted):
+    def inner_prompt(cmd, mark):
         term.lines.append("Enter password:")        # a program waiting, not sudo
 
         def finish(t):
             reads[0] += 1
             if reads[0] == 3:
-                t.lines += ["done", "", f"{server.RC_MARK}=0", t.prompt + " "]
+                t.lines += ["done", "", f"{mark}=0", t.prompt + " "]
                 t.on_read = None
         term.on_read = finish
     term._execute = inner_prompt
@@ -352,18 +460,19 @@ def test_sudo_does_not_answer_a_prompt_from_the_program_it_is_running(bridge, te
 
 
 def test_a_programs_own_password_prompt_is_never_answered(bridge, term):
-    """Only the marker this call passed to `sudo -p` counts: mysql's "Enter password:"
-    must be left to the human, not fed the SSH password."""
+    """Without sudo=true no marker is watched for at all: mysql's "Enter password:" is
+    left to the human, not fed the host password."""
     term.outputs["mysql -u root -p"] = []
     claim()
 
-    def prompt_instead(cmd, rc_wanted):
+    def prompt_instead(cmd, mark):
         term.lines.append("Enter password:")         # no prompt comes back
     term._execute = prompt_instead
     out = run(server.run_command("mysql -u root -p", LOCAL, timeout=2))
     assert "status=" in out and "Enter password:" in out     # reported, not finished
     # nothing was typed at it: no password, and no ctrl-c either -- it is the human's
-    assert term.sent == ["mysql -u root -p" + server.RC_SUFFIX, "\r"]
+    assert term.renderer_typed == []
+    assert _split_rc(term.sent[0])[0] == "mysql -u root -p" and term.sent[1] == "\r"
 
 
 # ---- send_text / send_key ---------------------------------------------------

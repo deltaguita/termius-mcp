@@ -114,15 +114,26 @@ call and **nothing is typed**.
 
 ### sudo
 
-`sudo=true` wraps the command as `sudo -p <marker> -- sh -c '<command>'`, where the marker is
-random and belongs to that one call. When it appears on screen, the server asks the bridge to type
-the password Termius has saved for that host, inside the renderer; the password is not read here
-and is not part of any return value.
+`sudo=true` is two commands, not one.
 
-- Only a prompt carrying this call's own marker is answered. A program's own `Password:` is left
-  alone, so a command that asks for a secret of its own cannot harvest the host password.
+1. **Validate.** `SUDO_PROMPT=<marker> sudo -v` runs on its own, where `<marker>` is random and
+   belongs to that one call. When a line appears that **is** the marker, the server asks the bridge
+   to type the password Termius has saved for that host, inside the renderer; the password is not
+   read here and is not part of any return value.
+2. **Run.** The command then goes through `sudo -n -- sh -c '<command>'`. `-n` cannot prompt, so
+   nothing the command starts can be asked for a password at all.
+
+Why the split: the marker is not a secret. `sudo -p <marker>` would put it in argv, where any
+local account can read it off `ps` or `/proc/<pid>/cmdline`, and a program running under that sudo
+could print the marker and be handed the password. `SUDO_PROMPT` lives in the environment of a
+setuid binary, which other accounts cannot read, and validating first means none of the caller's
+code is running at the moment the prompt is answered.
+
+- The whole line must be the marker, not merely end with it.
 - A rejected password is not typed again: the line is interrupted with ctrl-c and the call fails.
-  Repeating it would spend login attempts on a password that is already known to be wrong.
+  Repeating it would spend login attempts on a password already known to be wrong, and
+  `pam_faillock` locks the account at three. In `run_on_host`, a host that refused is skipped for
+  the remaining rounds.
 - A host with no saved password is interrupted and reported, rather than left waiting at a prompt
   no one will answer.
 - The command still runs through one `sh -c`, so the quoting rules are the same as without sudo.
@@ -229,13 +240,13 @@ uv run --script tests/smoke_live.py "Local Terminal"
 |---|---|
 | `tests/test_filters.py` | ANSI stripping, blank-run collapsing, head/tail capping, prompt and cursor-position detection, key table |
 | `tests/test_claims_and_locks.py` | Claim ownership, dead owner, idle expiry, corrupt claim file, cross-process lock, lock released on crash, lock directory permissions |
-| `tests/test_tools.py` | Every input tool refused without a claim and nothing typed; target resolution and the capped wrong-id hint; `run_command` returning the exit code without the command text, against a running, half-typed, progress-line or still-drawing tab, and a stalled progress line not mistaken for completion; sudo answering only its own marker, not retrying a rejected password, and interrupting a host with no saved password; claim not stolen when a command outlives its claim |
+| `tests/test_tools.py` | Every input tool refused without a claim and nothing typed; target resolution and the capped wrong-id hint; `run_command` returning the exit code without the command text, a per-call marker, output that prints a marker-shaped line, a command the shell could not finish refused before anything is typed, continuation prompts not read as idle shells, a comment that swallows the marker still finishing at once, a stalled progress line not mistaken for completion; sudo validated in a command of its own with the marker out of argv, a prompt that merely ends with the marker left alone, a rejected password not retyped, a host with no saved password interrupted, and the password absent from everything the server typed or returned; claim not stolen when a command outlives its claim |
 | `tests/test_connect.py` | `connect_host`: reuses a tab this session opened itself (registry), never a human-opened tab, another session's tab or one claimed elsewhere, `list_terminal_sessions` shows who opened a tab, `new_tab` always opens, opens and claims only the new tab, unknown/duplicate labels and allow-list refused before anything opens, dry run opens nothing, several windows refused, no-new-tab / ambiguous tabs not claimed, a tab opened earlier by a human never taken; the host probe across four shells and three release files; a failed connect classified per layer, and an empty tab read as dropped packets rather than sent to `read_terminal` |
-| `tests/test_run_on_host.py` | One call covering several hosts in order and never in parallel, one host failing without stopping the rest, tabs reused on a second round, `repeat`/`interval` rounds and their single sleep, `keep` leaving claims in place |
-| `tests/test_files.py` | `put_file` / `get_file` / `run_script` against a tab whose commands really run through `/bin/sh`: a payload with quotes, `$VAR`, backticks, CJK and emoji returned byte for byte, md5 compared on both sides with a `command -v md5sum` branch, a truncated download and invalid base64 refused, the script's own text not echoed back |
-| `tests/test_hygiene.py` | Markers written 0600 by an atomic write, markers of vanished tabs swept, a `.lock` someone still holds never deleted, `claims.mutex` and `connect.lock` untouched |
+| `tests/test_run_on_host.py` | One call covering several hosts in order and never in parallel, one host failing without stopping the rest, tabs reused on a second round, `repeat`/`interval` rounds and their single sleep, `keep` leaving claims in place, a claim the caller already held not released, a host that refused sudo skipped for the remaining rounds |
+| `tests/test_files.py` | `put_file` / `get_file` / `run_script` against a tab whose commands really run through `/bin/sh`, exit-code suffix included: a payload with quotes, `$VAR`, backticks, CJK and emoji returned byte for byte, md5 compared on both sides with a `command -v md5sum` branch, a same-length corruption and a truncated download refused, a growing log still checksumming, destination and staging file created 0600 and an explicit `mode` still applied, nothing left in `/tmp` when an upload fails, a step with no exit code treated as a failure, newlines refused in every parameter |
+| `tests/test_hygiene.py` | Markers written 0600 by an atomic write, markers of vanished tabs swept, a `.lock` someone still holds never deleted, a live session's claim never collected and a dead owner's still collected, nothing swept at all while a second Termius window hides part of the tab list, `claims.mutex` and `connect.lock` untouched |
 | `tests/test_multi_window.py` | Window counting and selection, input/claims refused with several windows, partial-view warning on reads |
-| `tests/bridge.test.js` | No secrets in `hosts`/`keychain`/`sessions`; pool lookup for unmounted tabs; no cross-tab delivery; wide-character row joining; cursor-position text for prompt detection; `connectHost` resolves a unique saved host, never opens a new window, never returns host data; `typeHostPassword` types the vault password into the tab and returns neither the password nor its length, and reports a host that has none |
+| `tests/bridge.test.js` | No secrets in `hosts`/`keychain`/`sessions`; pool lookup for unmounted tabs; no cross-tab delivery; wide-character row joining; cursor-position text for prompt detection; `connectHost` resolves a unique saved host, never opens a new window, never returns host data; `typeHostPassword` types the vault password into the tab and returns neither the password nor its length, reports a host that has none, and never takes the password or the identity of a different saved host that shares a label and address |
 | `tests/smoke_live.py` | End-to-end on a real local tab (12 checks, including a running progress line) |
 
 Known limits that tests cannot remove (a REPL parked at `> ` looks like a prompt) are listed in

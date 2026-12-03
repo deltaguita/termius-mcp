@@ -46,8 +46,17 @@ PROMPT_TAIL = re.compile(r"[$#%>❯]\s*$")
 PROMPT_OMZ = re.compile(r"^➜ +\S+( git:\([^)]*\))?( ✗)?$")
 
 
+# zsh names its continuation prompt after what it is waiting for ("quote> ", "heredoc> ").
+# Each one ends in "> " and would otherwise read as an idle shell.
+PROMPT_PS2 = re.compile(r"^(quote|dquote|bquote|heredoc(\s+\S+)?|pipe|cmdand|cmdor|cursh"
+                        r"|array|math|subst|else|then|do|if|while|for|case|select|repeat"
+                        r"|until|func|brace)>\s*$")
+
+
 def _is_prompt(line: str) -> bool:
-    return bool(line) and bool(PROMPT_TAIL.search(line) or PROMPT_OMZ.match(line))
+    if not line or PROMPT_PS2.match(line.strip()):
+        return False
+    return bool(PROMPT_TAIL.search(line) or PROMPT_OMZ.match(line))
 
 
 def _at_prompt(read: dict) -> bool:
@@ -103,8 +112,11 @@ Credentials and host keys
   is answered per TERMIUS_HOSTKEY (default "Add and continue"); a CHANGED key is never
   accepted. A login password prompt is not answered: read it and ask the human.
 - sudo=true is the one place a secret moves, and Termius types its own saved password
-  inside its renderer: it is never read here and never returned. Only a prompt this
-  server created is answered, never a program's own "Password:".
+  inside its renderer: it is never read here and never returned. It is answered during
+  a `sudo -v` of its own, before your command exists, and only for a line that IS this
+  call's prompt marker -- never a program's own "Password:". Your command then runs
+  under `sudo -n`, which cannot prompt at all. A refused password is not typed again:
+  three tries lock the account on most hosts.
 
 Output costs
 - Every result is the output only, with an exit code; the command is not echoed back.
@@ -433,11 +445,17 @@ def _touch_claim(s: dict) -> None:
 TAB_STEM = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F-]{4,}$")
 
 
-def _sweep_markers(sessions: list[dict]) -> None:
+def _sweep_markers(sessions: list[dict], partial: bool = False) -> None:
     """Delete markers for tabs Termius no longer has. Nothing expires these files on its
     own: a session that ends leaves its .opened and .lock behind, and they accumulate
     (63 files, some two days old, before this existed). Best effort -- a sweep must never
-    fail the call it is folded into."""
+    fail the call it is folded into.
+
+    `partial` means the tab list is known to be incomplete (more than one Termius main
+    window), and then nothing is swept: a tab that is alive in the window this server
+    cannot see looks exactly like a tab that is gone."""
+    if partial:
+        return
     try:
         live = {s["id"] for s in sessions}
         stale = [f for f in LOCK_DIR.iterdir()
@@ -461,6 +479,15 @@ def _sweep_markers(sessions: list[dict]) -> None:
                     continue
                 finally:
                     os.close(fd)
+            elif f.suffix == ".claim":
+                # A claim is another session's live state. Take it only when it is ours,
+                # or when its owner is gone / idle past the limit: the tab list this
+                # sweep ran against was read a moment ago, and a claim written since
+                # then belongs to a session that is working right now.
+                with _claims_mutex():
+                    c = _read_claim(f.stem)     # None once dead or idled out
+                    if c is None or _mine(c):
+                        f.unlink(missing_ok=True)
             else:
                 f.unlink(missing_ok=True)
         except OSError:
@@ -536,26 +563,29 @@ async def _connect_lock():
 
 
 def _reuse_tab(sessions: list[dict], want: str, label: str, claim: bool) -> dict | None:
-    """A connected tab of host `want` this session opened and may use, claimed if `claim`.
-    Own claim first, then an unclaimed one. None = no tab of that host at all (open one).
-    Raises when tabs exist but cannot be used safely, so the caller never opens a duplicate
-    behind another session's back."""
+    """(a connected tab of host `want` this session opened and may use, whether THIS call
+    created its claim), claimed if `claim`. Own claim first, then an unclaimed one.
+    (None, False) = no tab of that host at all (open one). Raises when tabs exist but
+    cannot be used safely, so the caller never opens a duplicate behind another session's
+    back. The second element decides who may release: a claim the caller already held is
+    not this call's to give away."""
     # Only tabs THIS session opened through connect_host. A tab a human opened, or one another
     # session opened, is never taken implicitly (claim_terminal does that, explicitly).
     tabs = [s for s in sessions if (s["host"] or "").lower() == want and s["connected"]
             and (_read_opened(s["id"]) or {}).get("token") == OWNER["token"]]
     if not tabs:
-        return None
+        return None, False
     with _claims_mutex():
         claims = {t["id"]: _read_claim(t["id"]) for t in tabs}
         mine = [t for t in tabs if _mine(claims[t["id"]])]
         free = [t for t in tabs if not claims[t["id"]]]
         pick = mine or free
         if len(pick) == 1:
+            t = pick[0]
+            held = bool(claims[t["id"]])         # already ours before this call
             if claim:
-                t = pick[0]
                 _write_claim(t["id"], claims[t["id"]]["since"] if claims[t["id"]] else None)
-            return pick[0]
+            return t, not held
         if len(pick) > 1:
             ids = ", ".join(t["id"][:8] for t in pick)
             raise RuntimeError(f"{len(pick)} tabs of {label} are available ({ids}); nothing was "
@@ -696,10 +726,11 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
             res = await p.call("connectHost", host, True)
             want = (res["label"] or "").lower()
             if not new_tab:
-                reuse = _reuse_tab(existing, want, res["label"], claim=not dry_run)
+                reuse, new_claim = _reuse_tab(existing, want, res["label"],
+                                              claim=not dry_run)
                 if reuse:
-                    return {"kind": "dry-reuse" if dry_run else "reused",
-                            "s": reuse, "label": res["label"]}
+                    return {"kind": "dry-reuse" if dry_run else "reused", "s": reuse,
+                            "label": res["label"], "new_claim": new_claim}
             if dry_run:
                 return {"kind": "dry-open", "label": res["label"], "address": res["address"]}
             res = await p.call("connectHost", host, False)
@@ -739,7 +770,7 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
                 facts, facts_err = await _probe_host(p, s)
         else:
             trouble = await _connect_trouble(p, s)
-    return {"kind": "opened", "s": s, "wait": wait, "hostkey": hostkey,
+    return {"kind": "opened", "s": s, "wait": wait, "hostkey": hostkey, "new_claim": True,
             "hostkey_err": hostkey_err, "facts": facts, "facts_err": facts_err,
             "trouble": trouble}
 
@@ -794,11 +825,17 @@ async def _run_one_host(name: str, command: str, timeout: int, sudo: bool,
                         claimed: dict) -> tuple[dict, dict]:
     r = await _connect_tab(name, probe=False, wait=min(CONNECT_WAIT_MAX, max(10, timeout)))
     s = r["s"]
-    claimed[s["id"]] = s["name"]
+    # Only a claim THIS call created may be released at the end. Releasing one the caller
+    # already held (connect_host, then run_on_host on the same host) would take the tab
+    # out from under its own session's next command, and hand another session the gap.
+    if r.get("new_claim"):
+        claimed[s["id"]] = s["name"]
     if not s["connected"]:
         raise RuntimeError(f"tab {s['id'][:8]} opened but never connected. "
                            + (r.get("trouble") or "read_terminal to see why")
-                           + "; the tab is left claimed")
+                           + "; the tab stays open so you can read it"
+                           + ("" if r.get("new_claim")
+                              else ", and your existing claim on it is untouched"))
     async with Page() as p:
         live = await _resolve(p, s["id"][:8], strict=True)
         async with _tab_lock(live):
@@ -836,14 +873,27 @@ async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
     cap = max(20, MAX_LINES // (len(names) * repeat))
 
     blocks, ok, failed, claimed = [], 0, 0, {}
+    # A host that refused sudo is not asked again in a later round or a repeated name:
+    # the password is already known to be wrong, and three tries lock the account.
+    sudo_dead: dict[str, str] = {}
     try:
         for rnd in range(1, repeat + 1):
             if rnd > 1 and interval:
                 await asyncio.sleep(interval)
             for name in names:
                 tag = name if repeat == 1 else f"{name} round {rnd}/{repeat}"
+                if name in sudo_dead:
+                    failed += 1
+                    blocks.append(f"=== {tag} SKIPPED: {sudo_dead[name]}")
+                    continue
                 try:
                     out, s = await _run_one_host(name, command, timeout, sudo, claimed)
+                except SudoRefused as e:
+                    failed += 1
+                    blocks.append(f"=== {tag} FAILED: {e}")
+                    sudo_dead[name] = (f"sudo was refused on this host in round {rnd}; the "
+                                       "password was not typed again")
+                    continue
                 except Exception as e:          # one host must not take the others down
                     failed += 1
                     blocks.append(f"=== {tag} FAILED: {e}")
@@ -882,7 +932,20 @@ B64_DEC = "base64 -d < {src} > {dst} 2>/dev/null || base64 -D < {src} > {dst}"
 # never run -- a verified-looking transfer with no checksum behind it.
 MD5 = ("if command -v md5sum >/dev/null 2>&1; then md5sum < {src} | cut -d' ' -f1; "
        "else md5 -q {src}; fi")
-B64_READ = "printf '{start}\\n'; base64 < {src}; printf '{end}\\n'"
+# The same, reading stdin: both tools digest stdin when given no file, which is how the
+# first N bytes of a file that is still being appended to can be checksummed.
+MD5_STDIN = ("if command -v md5sum >/dev/null 2>&1; then md5sum | cut -d' ' -f1; "
+             "else md5 -q; fi")
+B64_READ = "printf '{start}\\n'; {read}; printf '{end}\\n'"
+
+
+def _one_line(value: str | None, what: str) -> str | None:
+    """A newline in any of these ends the command line early, so the rest of it -- the
+    exit-code marker included -- becomes a second command. run_command refuses newlines
+    for the same reason."""
+    if value is not None and ("\n" in value or "\r" in value):
+        raise ValueError(f"{what} must be a single line (no newlines)")
+    return value
 
 
 @contextlib.asynccontextmanager
@@ -897,10 +960,12 @@ async def _target(host: str | None, session: str | None, timeout: int, keep: boo
     if host is not None:
         r = await _connect_tab(host, probe=False,
                                wait=min(CONNECT_WAIT_MAX, max(10, timeout)))
-        tid = r["s"]["id"]
+        # Same rule as run_on_host: release only a claim this call created.
+        tid = r["s"]["id"] if r.get("new_claim") else None
         if not r["s"]["connected"]:
-            raise RuntimeError(f"tab {tid[:8]} opened but never connected (host-key or "
-                               "password prompt? read_terminal); it is left claimed")
+            raise RuntimeError(f"tab {r['s']['id'][:8]} opened but never connected "
+                               "(host-key or password prompt? read_terminal)")
+        session = r["s"]["id"][:8]
     try:
         async with Page() as p:
             s = await _resolve(p, tid[:8] if tid else session, strict=True)
@@ -916,11 +981,15 @@ async def _target(host: str | None, session: str | None, timeout: int, keep: boo
 
 
 async def _step(p: Page, s: dict, command: str, timeout: int, what: str) -> dict:
-    """One command that must succeed, or the transfer stops and says where."""
+    """One command that must succeed, or the transfer stops and says where. A missing
+    exit code is a failure here, not a pass: without it there is no evidence the step
+    worked, and reporting "(mode 755)" for a chmod that never ran is worse than
+    stopping."""
     out = await _exec(p, s, command, timeout)
-    if out["status"] != "done" or (out["rc"] not in (0, None)):
+    if out["status"] != "done" or out["rc"] != 0:
         tail = " / ".join(out["body"][-3:]) or "(no output)"
-        raise RuntimeError(f"{what} failed (exit={out['rc']}, status={out['status']}): {tail}")
+        rc = "none came back" if out["rc"] is None else out["rc"]
+        raise RuntimeError(f"{what} failed (exit={rc}, status={out['status']}): {tail}")
     return out
 
 
@@ -934,13 +1003,20 @@ async def _put_bytes(p: Page, s: dict, data: bytes, remote: str, timeout: int) -
     stage = f"/tmp/.kc-{uuid.uuid4().hex[:8]}.b64"
     qs = shlex.quote(stage)
     chunks = [b64[i:i + XFER_CHUNK] for i in range(0, len(b64), XFER_CHUNK)] or [""]
-    for i, chunk in enumerate(chunks):
-        await _step(p, s, f"printf '%s' {shlex.quote(chunk)} {'>' if i == 0 else '>>'} {qs}",
-                    timeout, f"writing chunk {i + 1}/{len(chunks)}")
     try:
-        await _step(p, s, B64_DEC.format(src=qs, dst=q), timeout, "decoding on the host")
+        for i, chunk in enumerate(chunks):
+            # umask 077 while it is created: the staging file holds the whole payload and
+            # the destination may hold a key or a config, and the host's default umask is
+            # usually 022. A `mode` the caller asked for is applied afterwards.
+            await _step(p, s, f"( umask 077; printf '%s' {shlex.quote(chunk)} "
+                              f"{'>' if i == 0 else '>>'} {qs} )",
+                        timeout, f"writing chunk {i + 1}/{len(chunks)}")
+        await _step(p, s, f"( umask 077; {B64_DEC.format(src=qs, dst=q)} )", timeout,
+                    "decoding on the host")
         out = await _step(p, s, MD5.format(src=q), timeout, "checksumming on the host")
     finally:
+        # From the first chunk on, so a failure half way does not leave the payload
+        # sitting in /tmp on the host.
         await _exec(p, s, f"rm -f {qs}", timeout)
     remote_md5 = (out["body"][-1].split()[0] if out["body"] else "")
     local_md5 = hashlib.md5(data).hexdigest()
@@ -962,7 +1038,12 @@ async def _get_bytes(p: Page, s: dict, remote: str, max_bytes: int, timeout: int
         raise ValueError(f"{remote} is {n} bytes, over max_bytes={max_bytes}. Raise it, or "
                          "reduce on the host first (tail / grep / sort | uniq -c), which is "
                          "cheaper than moving the whole file")
-    out = await _step(p, s, B64_READ.format(start=B64_START, src=q, end=B64_END),
+    # Every read is of the FIRST n bytes, so a file being appended to (any log) still
+    # checksums: the bytes past n are nobody's business here, and without `head` the md5
+    # of a growing file would never match what came back.
+    head = f"head -c {n} < {q}"
+    out = await _step(p, s, B64_READ.format(start=B64_START, read=f"{head} | base64",
+                                            end=B64_END),
                       timeout, f"reading {remote}")
     body = out["body"]
     try:
@@ -979,6 +1060,17 @@ async def _get_bytes(p: Page, s: dict, remote: str, max_bytes: int, timeout: int
     if len(data) != n:
         raise RuntimeError(f"{remote} is {n} bytes on the host but {len(data)} came back; "
                            "treat this as a failed read")
+    # The length alone is not a checksum: base64 is decoded with validate=False, so a
+    # character the terminal mangled is dropped silently and a same-length corruption
+    # reads as a clean transfer. put_file compares md5; so does this.
+    sums = await _step(p, s, f"{head} | ( {MD5_STDIN} )", timeout,
+                       f"checksumming {remote}")
+    remote_md5 = (sums["body"][-1].split()[0] if sums["body"] else "")
+    local_md5 = hashlib.md5(data).hexdigest()
+    if remote_md5 != local_md5:
+        raise RuntimeError(f"what came back for {remote} does not match the host: md5 "
+                           f"{local_md5} here, {remote_md5 or '(none)'} there; treat this "
+                           "as a failed read")
     return data
 
 
@@ -994,6 +1086,8 @@ async def put_file(remote_path: str, content: str | None = None, local_path: str
     a tab you hold. `mode` chmods it afterwards (e.g. "755")."""
     if (content is None) == (local_path is None):
         raise ValueError("pass exactly one of content= or local_path=")
+    _one_line(remote_path, "remote_path")
+    _one_line(mode, "mode")
     data = (Path(local_path).read_bytes() if local_path is not None
             else content.encode())
     async with _target(host, session, timeout, keep) as (p, s):
@@ -1013,6 +1107,7 @@ async def get_file(remote_path: str, host: str | None = None, session: str | Non
     not its contents, so a big file cannot flood the conversation. `inline=true` also
     returns the text when it is small. Refuses anything over `max_bytes`: reduce it on
     the host first (grep / tail / sort | uniq -c) rather than moving it all."""
+    _one_line(remote_path, "remote_path")
     async with _target(host, session, timeout, keep) as (p, s):
         data = await _get_bytes(p, s, remote_path, max_bytes, timeout)
     XFER_DIR.mkdir(mode=0o700, exist_ok=True)
@@ -1043,6 +1138,8 @@ async def run_script(script: str | None = None, local_path: str | None = None,
     `args` is appended to the command. `sudo=true` runs the script as root."""
     if (script is None) == (local_path is None):
         raise ValueError("pass exactly one of script= or local_path=")
+    _one_line(args, "args")
+    _one_line(interpreter, "interpreter")
     text = (Path(local_path).read_text() if local_path is not None else script)
     if not text.strip():
         raise ValueError("the script is empty")
@@ -1050,15 +1147,17 @@ async def run_script(script: str | None = None, local_path: str | None = None,
     remote = f"/tmp/.kc-{uuid.uuid4().hex[:8]}.sh"
     q = shlex.quote(remote)
     runner = (q if shebang and not interpreter
-              else f"{interpreter or 'sh'} {q}")
+              else f"{shlex.quote(interpreter) if interpreter else 'sh'} {q}")
     async with _target(host, session, timeout, keep) as (p, s):
-        await _put_bytes(p, s, text.encode(), remote, min(timeout, 120))
-        if shebang and not interpreter:
-            await _step(p, s, f"chmod 700 {q}", timeout, "chmod")
         try:
+            await _put_bytes(p, s, text.encode(), remote, min(timeout, 120))
+            if shebang and not interpreter:
+                await _step(p, s, f"chmod 700 {q}", timeout, "chmod")
             out = await _exec(p, s, f"{runner}{(' ' + args) if args else ''}",
                               timeout, sudo=sudo)
         finally:
+            # Covers a failed upload too: the script is the caller's text, and leaving
+            # it in /tmp on the host is exactly what this tool exists to avoid.
             await _exec(p, s, f"rm -f {q}", min(timeout, 30))
     return _fmt_result(s["name"], out, MAX_LINES)
 
@@ -1090,7 +1189,8 @@ async def list_terminal_sessions() -> str:
     async with Page() as p:
         ss = await p.call("sessions")
         warn = _window_warning(p)
-    _sweep_markers(ss)
+        partial = p.windows > 1
+    _sweep_markers(ss, partial=partial)
     if not ss:
         return "(no open sessions — open one in Termius)"
     rows = []
@@ -1223,42 +1323,87 @@ async def send_key(key: str, session: str | None = None) -> str:
 # for: every command gets `; printf '\nkcrc=%s\n' $?` appended and that line is taken
 # back out of the output. Without it the caller can only guess success from wording.
 RC_MARK = "kcrc"
-RC_RE = re.compile(rf"^{RC_MARK}=(-?\d+)$")
-RC_SUFFIX = f"; printf '\\n{RC_MARK}=%s\\n' $?"
+def _rc_mark() -> str:
+    """A fresh marker per call. A fixed one can be printed by the command's own output,
+    and then a timed-out command reports the exit code of nothing at all."""
+    return f"{RC_MARK}-{uuid.uuid4().hex[:8]}"
 
 
-def _with_rc(command: str) -> tuple[str, bool]:
-    """(what to type, whether an exit code should come back). A command left open by a
-    trailing &, |, && or \\ cannot take a `;` after it, so those are typed as they are."""
+def _rc_suffix(mark: str) -> str:
+    return f"; printf '\\n{mark}=%s\\n' $?"
+
+
+def _rc_re(mark: str) -> re.Pattern:
+    return re.compile(rf"^{re.escape(mark)}=(-?\d+)$")
+
+
+# Shapes that leave the shell in a continuation (PS2) instead of running: the suffix
+# would become part of a heredoc or a string, the call would look finished, and the NEXT
+# command would be typed into the continuation and run as something nobody asked for.
+OPEN_TAIL = ("|", "\\", "&&")
+
+
+def _with_rc(command: str, mark: str) -> str:
+    """What to type so the shell reports the exit code. Refuses a command that cannot
+    come back to a prompt on its own."""
     base = command.rstrip()
-    if base.endswith(("&", "|", "\\")):
-        return command, False
+    if base.endswith(OPEN_TAIL):
+        raise ValueError(f"this command ends in {base[-2:].strip()!r}, so the shell would "
+                         "sit in a continuation prompt waiting for the rest of it, and the "
+                         "next command would be typed into that. Send one complete command, "
+                         "or put the whole thing in run_script.")
+    try:
+        tokens = shlex.split(command)
+    except ValueError as e:                     # unbalanced quote, dangling backslash
+        raise ValueError(f"this command is not complete ({e}), so the shell would wait for "
+                         "the rest of it. Quote it fully, or use run_script.") from None
+    if any(t.startswith("<<") for t in tokens):
+        raise ValueError("a heredoc leaves the shell in a continuation prompt; put the "
+                         "script in run_script, or the text in put_file, instead.")
+    if base.endswith("&"):                      # background: no `;` after `&`
+        return base + f" printf '\\n{mark}=%s\\n' $?"
     base = base[:-1].rstrip() if base.endswith(";") else base
     if not base:
-        return command, False
-    return base + RC_SUFFIX, True
+        raise ValueError("empty command")
+    return base + _rc_suffix(mark)
 
 
-def _take_rc(body: list[str]) -> tuple[list[str], int | None]:
-    """Pull the marker line out of the output and return the code it carried."""
+def _take_rc(body: list[str], mark: str) -> tuple[list[str], int | None]:
+    """The output up to the marker line, and the code it carried. Everything after the
+    marker is the shell drawing its next prompt -- one line of it for most shells, two
+    for the framed ones (powerlevel10k, starship, Kali), and a stray prompt line read
+    back as data made put_file compare a prompt against an md5."""
+    rc_re = _rc_re(mark)
     for i in range(len(body) - 1, -1, -1):
-        m = RC_RE.match(body[i].strip())
+        m = rc_re.match(body[i].strip())
         if m:
             rest = body[:i]
             # the marker's own leading \n (there so it lands on its own line even when
             # the output had no trailing newline) must not show up as a blank line
             while rest and not rest[-1].strip():
                 rest.pop()
-            return rest + body[i + 1:], int(m.group(1))
+            return rest, int(m.group(1))
     return body, None
 
 
-def _sudo_wrap(command: str, mark: str) -> str:
-    """`sudo -p <mark> -- sh -c '<command>'`: the whole command line runs as root (pipes
-    and redirections included, which `sudo cmd | other` would not do), and sudo's prompt
-    is replaced by a marker this server recognises. The password is NEVER handled here:
-    see _answer_sudo."""
-    return f"sudo -p {shlex.quote(mark)} -- sh -c {shlex.quote(command)}"
+def _sudo_wrap(command: str) -> str:
+    """`sudo -n -- sh -c '<command>'`: the whole command line runs as root (pipes and
+    redirections included, which `sudo cmd | other` would not do). `-n` never prompts --
+    the password was dealt with by _sudo_preauth before this command existed, so nothing
+    running here can be asked for it."""
+    return f"sudo -n -- sh -c {shlex.quote(command)}"
+
+
+def _sudo_preauth_cmd(mark: str) -> str:
+    """`sudo -v` on its own, with the prompt marker passed in the ENVIRONMENT.
+
+    `sudo -p <mark>` puts the marker in argv, where any local user can read it off `ps`
+    or /proc/<pid>/cmdline; a program running under that sudo could then print the marker
+    itself and be handed the vault password. sudo reads SUDO_PROMPT from its own
+    environment instead, and a setuid binary's environ is not readable by other users.
+    Validating first also means the caller's command has not started yet, so there is
+    nothing on the host that could forge the prompt at the moment we answer it."""
+    return f"SUDO_PROMPT={shlex.quote(mark)} sudo -v"
 
 
 async def _answer_sudo(p: Page, s: dict) -> None:
@@ -1271,7 +1416,7 @@ async def _answer_sudo(p: Page, s: dict) -> None:
 
 
 async def _run_locked(p: Page, s: dict, command: str, timeout: int,
-                      sudo_mark: str | None = None):
+                      sudo_mark: str | None = None, rc_re: re.Pattern | None = None):
     if not s["connected"]:
         raise RuntimeError(f"session {s['name']} is disconnected")
     before = await p.call("read", s["id"])
@@ -1322,15 +1467,16 @@ async def _run_locked(p: Page, s: dict, command: str, timeout: int,
         tail = cur[-1] if cur else ""
         stable = stable + 1 if cur == last else 0
         last = cur
-        # sudo is asking, with the marker THIS call passed to -p (so a program's own
-        # "Password:" is never answered). Read from after the echo, so the marker in the
-        # typed command line cannot trigger it.
-        if sudo_mark and tail.rstrip().endswith(sudo_mark):
+        # sudo is asking, with the marker THIS call put in SUDO_PROMPT. The whole line
+        # must BE the marker: `endswith` would hand the password to anything that prints
+        # a line ending in it, and the marker is not a secret. Read from after the echo,
+        # so the marker in the typed command line cannot trigger it either.
+        if sudo_mark and tail.strip() == sudo_mark:
             if answered:
                 await p.call("input", s["id"], "\x03")      # ctrl-c: never type it twice
-                raise RuntimeError("sudo asked again, so the password Termius has saved for "
-                                   "this host was rejected; the command was interrupted and "
-                                   "nothing further was typed")
+                raise SudoRefused("sudo asked again, so the password Termius has saved for "
+                                  "this host was rejected; the command was interrupted and "
+                                  "nothing further was typed")
             try:
                 await _answer_sudo(p, s)
             except Exception as e:
@@ -1342,8 +1488,18 @@ async def _run_locked(p: Page, s: dict, command: str, timeout: int,
             continue
         # A prompt-looking last line only counts when the cursor really sits after a
         # prompt: "Downloading... 45%" stays on screen unchanged for seconds while the
-        # program is still running, and used to be reported as done.
-        if cur and (tail == prompt or (_at_prompt(data) and stable >= 4)):
+        # program is still running, and used to be reported as done. The marker has to
+        # be there too: a continuation prompt is a prompt by every other test, and
+        # calling that done gets the NEXT command typed into the continuation.
+        # The shell's own PS1, back exactly as it was before the command, is proof enough
+        # on its own: a continuation prompt is a different string. The weaker test -- a
+        # line that merely LOOKS like a prompt -- also needs the marker, because that is
+        # what a continuation prompt passes, and calling it done gets the next command
+        # typed into the continuation.
+        if cur and (tail == prompt
+                    or (_at_prompt(data) and stable >= 4
+                        and (rc_re is None
+                             or any(rc_re.match(ln.strip()) for ln in cur)))):
             status = "done"
             break
         if stable >= 8 and tail.endswith((":", "?", "]")):
@@ -1353,21 +1509,49 @@ async def _run_locked(p: Page, s: dict, command: str, timeout: int,
     return status, last, prompt
 
 
-async def _exec(p: Page, s: dict, command: str, timeout: int, sudo: bool = False) -> dict:
-    """Run one command line and return {status, rc, body}: the OUTPUT only, with the
+async def _run_one(p: Page, s: dict, typed: str, timeout: int,
+                   sudo_mark: str | None = None) -> dict:
+    """Type one prepared line and return {status, rc, body}: the OUTPUT only, with the
     echo, the prompt, the exit-code marker and any sudo prompt taken out."""
-    mark = f"kcsudo-{uuid.uuid4().hex[:8]}:" if sudo else None
-    typed, want_rc = _with_rc(_sudo_wrap(command, mark) if sudo else command)
-    status, last, _ = await _run_locked(p, s, typed, timeout, sudo_mark=mark)
+    mark = _rc_mark()
+    status, last, _ = await _run_locked(p, s, _with_rc(typed, mark), timeout,
+                                        sudo_mark=sudo_mark, rc_re=_rc_re(mark))
     body = list(last or [])
     if status == "done" and body:
         body = body[:-1]                        # drop the fresh prompt
-    rc = None
-    if want_rc:
-        body, rc = _take_rc(body)
-    if mark:                                    # the prompt sudo printed for us
-        body = [ln for ln in body if ln.strip() != mark.strip()]
+    body, rc = _take_rc(body, mark)
+    if sudo_mark:                               # the prompt sudo printed for us
+        body = [ln for ln in body if ln.strip() != sudo_mark]
     return {"status": status, "rc": rc, "body": body}
+
+
+class SudoRefused(RuntimeError):
+    """The host would not authorise sudo. Separate from every other failure because it
+    must not be retried: each attempt spends one of the account's login attempts, and
+    pam_faillock locks it at three by default."""
+
+
+async def _sudo_preauth(p: Page, s: dict, timeout: int) -> None:
+    """Validate sudo once, in a command of its own, before the caller's command exists.
+    Raises when the password was refused or none is saved; the caller must not retry,
+    because the next attempt spends another of the host's login attempts on a password
+    already known to be wrong (pam_faillock locks the account at three)."""
+    mark = f"kcsudo-{uuid.uuid4().hex[:8]}"
+    out = await _run_one(p, s, _sudo_preauth_cmd(mark), max(5, min(timeout, 60)),
+                         sudo_mark=mark)
+    if out["status"] != "done" or out["rc"] not in (0, None):
+        tail = " / ".join(out["body"][-2:]) or "(no output)"
+        raise SudoRefused(f"sudo could not be authorised on {s['name']} "
+                          f"(exit={out['rc']}, status={out['status']}): {tail}. Nothing "
+                          "was run as root, and the password will not be typed again.")
+
+
+async def _exec(p: Page, s: dict, command: str, timeout: int, sudo: bool = False) -> dict:
+    """One command line, as the caller or (sudo=True) as root."""
+    if not sudo:
+        return await _run_one(p, s, command, timeout)
+    await _sudo_preauth(p, s, timeout)
+    return await _run_one(p, s, _sudo_wrap(command), timeout)
 
 
 def _rc_bit(out: dict) -> str:

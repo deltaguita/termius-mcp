@@ -2,6 +2,7 @@
 the CDP bridge so the tools can be exercised without Termius running."""
 import asyncio
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -18,27 +19,56 @@ def run(coro):
     return asyncio.run(coro)
 
 
+RC_TAIL = re.compile(r"; printf '\\n(kcrc-[0-9a-f]+)=%s\\n' \$\?\s*$")
+RC_BG = re.compile(r" printf '\\n(kcrc-[0-9a-f]+)=%s\\n' \$\?\s*$")
+
+
+def _split_rc(typed):
+    """(the command itself, the exit-code marker the server asked for or None)."""
+    m = RC_TAIL.search(typed) or RC_BG.search(typed)
+    return (typed[:m.start()], m.group(1)) if m else (typed, None)
+
+
+def _split_sudo(cmd):
+    """How this server spells sudo: ('preauth', prompt marker) for the validation step,
+    ('run', inner command) for the command that runs as root, else (None, None)."""
+    try:
+        t = shlex.split(cmd)
+    except ValueError:
+        return None, None
+    if len(t) == 3 and t[0].startswith("SUDO_PROMPT=") and t[1:] == ["sudo", "-v"]:
+        return "preauth", t[0][len("SUDO_PROMPT="):]
+    if len(t) >= 6 and t[0] == "sudo" and t[1] == "-n" and t[2:5] == ["--", "sh", "-c"]:
+        return "run", t[5]
+    return None, None
+
+
 class FakeTerm:
     """One terminal tab. `input()` mimics a shell: typed text lands on the prompt
     line, "\\r" runs it. `busy=True` models a foreground command that has not
     returned (the cursor line is empty, no prompt).
 
-    It models the two things the server adds to every command line: the exit-code
-    suffix (`outputs` is keyed by the bare command, `rcs` gives it a code) and sudo
-    (`sudo="ok"` prompts once and then runs, `sudo="bad"` keeps re-prompting)."""
+    It models the two things the server adds to a command line: the exit-code suffix
+    (`outputs` is keyed by the bare command, `rcs` gives it a code) and sudo, which is
+    two commands -- `sudo -v` to validate, then the command under `sudo -n`.
+    `sudo="ok"` prompts once and then validates, `sudo="bad"` keeps re-prompting,
+    `sudo=None` is a NOPASSWD host that never prompts."""
 
     def __init__(self, tab_id, name="Local Terminal", protocol="local", prompt="me@box %"):
         self.id, self.name, self.protocol, self.prompt = tab_id, name, protocol, prompt
         self.lines = [prompt + " "]
         self.busy = False
         self.on_read = None
-        self.sent = []                     # every chunk written via input()
+        self.sent = []                     # every chunk the SERVER wrote via input()
+        self.renderer_typed = []           # what the renderer typed by itself (password)
         self.outputs = {}                  # bare command -> output lines
         self.rcs = {}                      # bare command -> exit code (default 0)
         self.ran = []                      # bare commands that actually executed
         self.sudo = None                   # None = sudo needs no password
+        self.sudo_ok = False               # a password was accepted in this tab
         self.sudo_mark = None              # prompt currently on screen, if any
-        self.pending = None                # (command, rc_wanted) waiting for a password
+        self.sudo_prompt_prefix = ""       # text sudo's prompt is preceded by on its line
+        self.pending = None                # (what is waiting, rc marker)
 
     @property
     def cursor_row(self):
@@ -58,65 +88,75 @@ class FakeTerm:
             self.lines[-1] += data
 
     def _submit(self, typed):
-        rc_wanted = typed.endswith(server.RC_SUFFIX)
-        cmd = typed[:-len(server.RC_SUFFIX)] if rc_wanted else typed
-        mark, inner = _split_sudo(cmd)
-        if mark and self.sudo:                      # root needs a password first
-            self.sudo_mark, self.pending = mark, (inner, rc_wanted)
-            self.lines.append(mark)                 # sudo prints it with no newline
+        cmd, mark = _split_rc(typed)
+        kind, payload = _split_sudo(cmd)
+        if kind == "preauth":
+            self.ran.append(cmd)
+            if not self.sudo:                       # NOPASSWD: validates silently
+                self.sudo_ok = True
+                return self._finish(mark, 0)
+            self.sudo_mark, self.pending = payload, ("preauth", mark)
+            # sudo prints the prompt with no newline, so whatever was already on that
+            # line stays in front of it
+            self.lines.append(self.sudo_prompt_prefix + payload)
             return
-        self._execute(inner if mark else cmd, rc_wanted)
+        if kind == "run":
+            if self.sudo and not self.sudo_ok:      # -n never prompts
+                self.ran.append(cmd)
+                self.lines.append("sudo: a password is required")
+                return self._finish(mark, 1)
+            return self._execute(payload, mark)
+        self._execute(cmd, mark)
 
-    def _execute(self, cmd, rc_wanted):
-        self.ran.append(cmd)
-        self.lines += self.outputs.get(cmd, [])
-        if rc_wanted:
-            self.lines += ["", f"{server.RC_MARK}={self.rcs.get(cmd, 0)}"]
+    def _finish(self, mark, rc):
+        if mark:
+            self.lines += ["", f"{mark}={rc}"]
         self.lines.append(self.prompt + " ")
 
-    def answer_password(self):
-        """What the bridge does inside Termius: type the saved password + Enter."""
+    def _execute(self, cmd, mark):
+        self.ran.append(cmd)
+        self.lines += self.outputs.get(cmd, [])
+        self._finish(mark, self.rcs.get(cmd, 0))
+
+    def answer_password(self, password):
+        """What the bridge does inside Termius: type the saved password + Enter. It goes
+        in through the renderer, not through the server's own input calls, which is why
+        it is recorded apart from `sent`."""
+        self.renderer_typed.append(password)
         if self.sudo == "bad":
             self.lines += ["Sorry, try again.", self.sudo_mark]
             return
-        cmd, rc_wanted = self.pending
+        kind, mark = self.pending
         self.pending, self.sudo_mark = None, None
-        self._execute(cmd, rc_wanted)
+        if kind == "preauth":
+            self.sudo_ok = True
+            self._finish(mark, 0)
 
 
 class ShellTerm(FakeTerm):
-    """A tab whose commands REALLY run, through /bin/sh on this machine. The "remote
-    host" is the local machine, so the exact command strings the server types (base64
-    decode spellings, md5 fallbacks, wc -c, redirections) are exercised against a real
-    shell instead of a model of one."""
+    """A tab whose commands REALLY run, through /bin/sh on this machine, INCLUDING the
+    exit-code suffix the server appends. The "remote host" is the local machine, so the
+    exact command strings the server types (base64 decode spellings, md5 fallbacks,
+    wc -c, redirections) and the marker line itself are produced by a real shell instead
+    of by a model that agrees with the server by construction."""
 
-    def _execute(self, cmd, rc_wanted):
-        self.ran.append(cmd)
-        r = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True)
+    def _submit(self, typed):
+        self.ran.append(_split_rc(typed)[0])
+        r = subprocess.run(["/bin/sh", "-c", typed], capture_output=True, text=True)
         self.lines += (r.stdout + r.stderr).splitlines()
-        if rc_wanted:
-            self.lines += ["", f"{server.RC_MARK}={r.returncode}"]
         self.lines.append(self.prompt + " ")
-
-
-def _split_sudo(cmd):
-    """(prompt marker, inner command) for a line this server wrapped in sudo."""
-    try:
-        t = shlex.split(cmd)
-    except ValueError:
-        return None, None
-    if len(t) >= 7 and t[0] == "sudo" and t[1] == "-p" and t[3:6] == ["--", "sh", "-c"]:
-        return t[2], t[6]
-    return None, None
 
 
 class FakeBridge:
     """Quacks like server.Page for the tools (call(fn, *args))."""
 
+    PASSWORD = "Hunter2-VAULT-ONLY-IN-THE-RENDERER"
+
     def __init__(self, terms, windows=1):
         self.terms = {t.id: t for t in terms}
         self.windows = windows
         self.active = terms[0].id
+        self.password = self.PASSWORD
 
     async def __aenter__(self):
         return self
@@ -156,10 +196,13 @@ class FakeBridge:
 
     def _typeHostPassword(self, tid):
         """Stands in for the bridge: types the vault password inside the renderer and
-        returns no secret. `no_password` models a key-only host."""
+        returns no secret. The password is a real string here, so a test can assert that
+        this exact value never appears in what the server typed or returned -- searching
+        for the word "password" would pass no matter what leaked. `no_password` models a
+        key-only host."""
         if getattr(self, "no_password", False):
             raise RuntimeError("Termius has no password saved for identity 'sre-wells'")
-        self.terms[tid].answer_password()
+        self.terms[tid].answer_password(self.password)
         return {"typed": True, "identity": "sre-wells"}
 
 

@@ -37,6 +37,22 @@ def test_a_single_host_can_be_passed_as_a_string(rb):
     assert "1 host(s), 1 ok, 0 failed" in out and "up 7 days" in out
 
 
+def test_a_claim_the_caller_already_held_is_left_alone(rb):
+    """connect_host, then run_on_host on the same host: releasing a claim this call did
+    not create takes the tab out from under the caller's own next command, and hands
+    another session the gap."""
+    run(server.connect_host("web-1", probe=False))
+    tab = opened(rb, "web-1")[0]
+    assert server._mine(server._read_claim(tab.id))
+    run(server.run_on_host(["web-1"], "uptime", timeout=5))
+    assert server._mine(server._read_claim(tab.id))     # still held, not given away
+
+
+def test_a_claim_this_call_created_is_still_released(rb):
+    run(server.run_on_host(["web-1"], "uptime", timeout=5))
+    assert server._read_claim(opened(rb, "web-1")[0].id) is None
+
+
 def test_a_failing_host_does_not_stop_the_others(rb):
     out = run(server.run_on_host(["web-1", "nope-9", "db-1"], "uptime", timeout=5))
     assert "2 ok, 1 failed" in out
@@ -110,4 +126,15 @@ def test_sudo_is_passed_through_per_host(rb):
     rb.term_outputs = {"id -u": ["0"]}
     out = run(server.run_on_host(["web-1"], "id -u", timeout=5, sudo=True))
     tab = opened(rb, "web-1")[0]
-    assert tab.ran == ["id -u"] and "exit=0" in out
+    assert tab.ran[-1] == "id -u" and "exit=0" in out
+
+
+def test_a_refused_sudo_password_is_not_typed_again_in_a_later_round(rb):
+    """Each attempt spends one of the account's login attempts, and pam_faillock locks it
+    at three, so a round-2 retry of a password already known to be wrong is a lockout."""
+    rb.sudo_mode = "bad"
+    out = run(server.run_on_host(["web-1"], "id -u", timeout=6, sudo=True, repeat=2))
+    tab = opened(rb, "web-1")[0]
+    assert tab.renderer_typed == [rb.password]      # typed once, not once per round
+    assert "FAILED" in out and "SKIPPED" in out
+    assert "round 2/2 SKIPPED" in out
