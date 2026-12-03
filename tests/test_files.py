@@ -221,6 +221,23 @@ def test_an_explicit_mode_still_wins(sh, tmp_path):
     assert oct(dst.stat().st_mode & 0o777) == oct(0o755)
 
 
+def test_a_tab_that_never_connects_does_not_keep_this_calls_claim(sh, tmp_path,
+                                                                  monkeypatch):
+    """`host=` opens and claims. If the tab never comes up, the call fails -- and used to
+    leave its own claim sitting on the tab for the next quarter of an hour, because the
+    check ran before the block that releases it."""
+    tab = {"id": "bbbb2222-0000-0000-0000-000000000002", "name": "web-1",
+           "connected": False}
+
+    async def never_connects(host, **kw):
+        server._write_claim(tab["id"])
+        return {"kind": "opened", "s": tab, "new_claim": True, "trouble": "nothing answered"}
+    monkeypatch.setattr(server, "_connect_tab", never_connects)
+    with pytest.raises(RuntimeError, match="never connected"):
+        run(server.put_file(str(tmp_path / "x"), content="y", host="web-1", timeout=10))
+    assert server._read_claim(tab["id"]) is None
+
+
 def _staged(b, suffix):
     """The temp paths this call actually used, read back out of the commands it typed --
     globbing /tmp would also find what an earlier run left there."""
@@ -244,10 +261,11 @@ def test_a_script_that_could_not_be_uploaded_is_not_left_on_the_host(sh, monkeyp
     assert scripts and not [f for f in scripts if Path(f).exists()]
 
 
-def test_a_step_with_no_exit_code_is_a_failure_not_a_pass(sh, tmp_path, monkeypatch):
-    """A trailing comment swallows the marker. Without a code there is no evidence the
-    step worked, and "md5 verified on both sides" would be a claim about nothing."""
-    monkeypatch.setattr(server, "MD5", "echo 0123456789abcdef0123456789abcdef #")
+def test_a_step_whose_marker_never_came_back_is_a_failure_not_a_pass(sh, tmp_path,
+                                                                     monkeypatch):
+    """Without a code there is no evidence the step worked, and "md5 verified on both
+    sides" would be a claim about nothing."""
+    monkeypatch.setattr(server, "_rc_suffix", lambda mark: "")   # no marker is ever asked for
     with pytest.raises(RuntimeError, match="none came back"):
         run(server.put_file(str(tmp_path / "f"), content="x", session=TAB, timeout=10))
 
@@ -278,11 +296,52 @@ def test_the_md5_check_still_works_on_a_host_without_md5sum(tmp_path):
     os.chmod(fake_bin / "md5", 0o755)
     target = tmp_path / "f"
     target.write_text("hello")
+    # PATH is the fake directory ONLY. Including /usr/bin or /bin would find a real
+    # md5sum (it is in /sbin on this machine, but /usr/bin on Linux), the md5sum branch
+    # would be taken, and the branch under test would never run.
+    r = subprocess.run(["/bin/sh", "-c", server.MD5.format(src=str(target))],
+                       capture_output=True, text=True, env={"PATH": str(fake_bin)})
+    assert r.returncode == 0
+    assert r.stdout.strip() == "deadbeefcafe", f"no checksum came back: {r.stdout!r}"
+
+
+def test_the_md5_branch_is_really_chosen_by_what_the_host_has(tmp_path):
+    """The reverse case, so the test above cannot pass by accident: with md5sum present,
+    its answer is the one that comes back."""
+    import subprocess
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    (fake_bin / "md5sum").write_text('#!/bin/sh\nprintf "%s  -\\n" "feedfacefeed"\n')
+    (fake_bin / "md5").write_text('#!/bin/sh\nprintf "%s\\n" "deadbeefcafe"\n')
+    for name in ("md5sum", "md5"):
+        os.chmod(fake_bin / name, 0o755)
+    target = tmp_path / "f"
+    target.write_text("hello")
+    # fake_bin first, so the fake md5sum shadows the real one; the rest of PATH is there
+    # because this branch pipes through `cut`.
     r = subprocess.run(["/bin/sh", "-c", server.MD5.format(src=str(target))],
                        capture_output=True, text=True,
                        env={"PATH": f"{fake_bin}:/usr/bin:/bin"})
-    assert r.returncode == 0
-    assert r.stdout.strip() == "deadbeefcafe", f"no checksum came back: {r.stdout!r}"
+    assert r.stdout.strip() == "feedfacefeed"
+
+
+def test_the_base64_decode_falls_back_to_the_bsd_spelling(sh, tmp_path, monkeypatch):
+    """GNU decodes with -d, BSD with -D. The `||` fallback is the only thing that makes
+    the same command work on both, and nothing exercised it on a host that has -d."""
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    real = "/usr/bin/base64"
+    (fake_bin / "base64").write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" = "-d" ]; then echo "base64: illegal option -- d" >&2; exit 1; fi\n'
+        f'exec {real} "$@"\n')
+    os.chmod(fake_bin / "base64", 0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ['PATH']}")
+    dst = tmp_path / "viaD.txt"
+    body = "decoded by the BSD spelling\n"
+    run(server.put_file(str(dst), content=body, session=TAB, timeout=20))
+    assert dst.read_text() == body
+    assert any("-D" in c for c in term(sh).ran)
 
 
 def test_get_file_reports_a_missing_file_clearly(sh, tmp_path):
@@ -316,6 +375,50 @@ def test_run_script_takes_an_interpreter_and_arguments(sh):
     out = run(server.run_script(script="import sys; print('args:', sys.argv[1:])\n",
                                 interpreter="python3", args="a b", session=TAB, timeout=30))
     assert "args: ['a', 'b']" in out and "exit=0" in out
+
+
+def test_run_script_takes_an_interpreter_with_a_flag(sh):
+    """`interpreter="python3 -u"` is a command and a flag. Quoting the whole string looks
+    for a file called "python3 -u" and gets exit 127."""
+    out = run(server.run_script(script="print('unbuffered')\n", interpreter="python3 -u",
+                                session=TAB, timeout=30))
+    assert "unbuffered" in out and "exit=0" in out
+
+
+class TwoLinePromptTerm(ShellTerm):
+    """A tab whose prompt takes two rows, as powerlevel10k, starship and Kali's default
+    do. The first row is part of the prompt, not output."""
+
+    def _submit(self, typed):
+        super()._submit(typed)
+        self.lines[-1:] = ["|--(user@host)-[~]", self.prompt + " "]
+
+
+@pytest.fixture
+def sh2(monkeypatch, lockdir, tmp_path):
+    term = TwoLinePromptTerm(TAB, name="web-1", protocol="ssh", prompt="|-$")
+    b = FakeBridge([term])
+    monkeypatch.setattr(server, "Page", lambda: b)
+    monkeypatch.setattr(server, "XFER_DIR", tmp_path / "down")
+    server._write_claim(TAB)
+    return b
+
+
+def test_a_two_line_prompt_does_not_reach_the_transfer_as_data(sh2, tmp_path):
+    """The row above the cursor is still prompt. Read back as data it became the host's
+    md5 in put_file and the file size in get_file, so both reported failure on a file
+    that was perfectly fine."""
+    dst = tmp_path / "framed.txt"
+    body = "written under a framed prompt\n"
+    out = run(server.put_file(str(dst), content=body, session=TAB, timeout=20))
+    assert dst.read_text() == body and "verified" in out
+    back = run(server.get_file(str(dst), session=TAB, max_bytes=1000, timeout=20))
+    assert f"{len(body.encode())} bytes" in back
+
+
+def test_a_two_line_prompt_is_not_returned_as_output(sh2):
+    out = run(server.run_command("echo hi", session=TAB, timeout=10))
+    assert out.splitlines()[-1] == "hi"
 
 
 def test_run_script_never_echoes_the_script_text_back(sh):

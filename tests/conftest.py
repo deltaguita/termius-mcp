@@ -68,6 +68,7 @@ class FakeTerm:
         self.sudo_ok = False               # a password was accepted in this tab
         self.sudo_mark = None              # prompt currently on screen, if any
         self.sudo_prompt_prefix = ""       # text sudo's prompt is preceded by on its line
+        self.sudo_delay = 0                # reads PAM takes to accept the password
         self.pending = None                # (what is waiting, rc marker)
 
     @property
@@ -95,6 +96,12 @@ class FakeTerm:
             if not self.sudo:                       # NOPASSWD: validates silently
                 self.sudo_ok = True
                 return self._finish(mark, 0)
+            if self.sudo == "pam":
+                # sudoers kept PAM's own prompt (passprompt_override off), or a PAM
+                # module is asking for something else entirely. SUDO_PROMPT never
+                # appears, so there is nothing this server may answer.
+                self.lines.append("OTP> ")
+                return
             self.sudo_mark, self.pending = payload, ("preauth", mark)
             # sudo prints the prompt with no newline, so whatever was already on that
             # line stays in front of it
@@ -128,6 +135,22 @@ class FakeTerm:
             return
         kind, mark = self.pending
         self.pending, self.sudo_mark = None, None
+        if self.sudo_delay:
+            # What a real host does: the password is not echoed, Enter leaves a blank
+            # line that gets trimmed away, and sudo's prompt stays the last line on
+            # screen while PAM (or LDAP behind it) is still deciding.
+            self.lines.append("")
+            left = {"n": self.sudo_delay}
+
+            def accept(t):
+                left["n"] -= 1
+                if left["n"] <= 0:
+                    t.on_read = None
+                    if kind == "preauth":
+                        t.sudo_ok = True
+                    t._finish(mark, 0)
+            self.on_read = accept
+            return
         if kind == "preauth":
             self.sudo_ok = True
             self._finish(mark, 0)

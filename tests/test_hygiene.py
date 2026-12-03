@@ -52,15 +52,17 @@ def test_markers_of_tabs_termius_no_longer_has_are_removed(lockdir):
 
 
 def test_the_sweep_never_takes_a_claim_another_live_session_holds(lockdir):
-    """A tab missing from the list this sweep ran against may simply have been claimed
-    since, by a session that is working in it right now."""
+    """A tab missing from the list this sweep ran against may simply have been opened and
+    claimed since, by a session that is working in it right now. Its `.opened` has to
+    survive too: without it `_reuse_tab` stops recognising the tab, and the next
+    connect_host opens a duplicate behind that session's back."""
     from conftest import foreign_claim
     c = foreign_claim(GONE, pid=os.getpid())        # a live owner, not us
     server._mark_opened(GONE)
     server._sweep_markers([{"id": LIVE}])
     assert server._claim_path(GONE).exists()
     assert json.loads(server._claim_path(GONE).read_text())["token"] == c["token"]
-    assert not server._opened_path(GONE).exists()   # ours to clean, and cleaned
+    assert server._opened_path(GONE).exists()
 
 
 def test_a_dead_owners_claim_is_still_collected(lockdir):
@@ -76,6 +78,19 @@ def test_nothing_is_swept_while_part_of_the_tab_list_is_invisible(lockdir):
     server._mark_opened(GONE)
     server._write_claim(GONE)
     server._sweep_markers([{"id": LIVE}], partial=True)
+    assert server._opened_path(GONE).exists() and server._claim_path(GONE).exists()
+
+
+def test_list_terminal_sessions_does_not_sweep_while_a_second_window_hides_tabs(
+        monkeypatch, lockdir):
+    """The tool that folds the sweep in has to pass the partial-view flag through; the
+    helper refusing to sweep is no use if nobody tells it the list is incomplete."""
+    server._mark_opened(GONE)
+    server._write_claim(GONE)
+    b = FakeBridge([FakeTerm(LIVE)], windows=2)
+    monkeypatch.setattr(server, "Page", lambda: b)
+    out = run(server.list_terminal_sessions())
+    assert "WARNING" in out
     assert server._opened_path(GONE).exists() and server._claim_path(GONE).exists()
 
 

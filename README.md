@@ -111,6 +111,14 @@ call and **nothing is typed**.
    The same cursor check decides when a command has finished.
 6. **Echo check** (`run_command` only). The command is typed first and sent with Enter only
    after the echo has stopped changing; if it never settles, the line is cleared (ctrl-u) and nothing runs.
+7. **Completeness check** (`run_command` and `run_on_host`). A command the shell could not finish
+   on its own is refused before anything is typed: a trailing `|`, `&&` or `||`, an unbalanced
+   quote or escape, a heredoc, an unclosed `$(`, backtick or `{`, a compound command with no
+   `fi` / `done` / `esac`, or one ending on `then` / `do` / `in`. Each of those leaves the shell
+   at a continuation prompt, and the next command would be typed into it. A comment is refused
+   too: it swallows the exit-code marker, which is the only evidence the command finished. The
+   check reads the command with quoted spans blanked out, so `grep '<<' f`, `awk '{print $1}'`
+   and `echo '# x'` are ordinary commands.
 
 ### sudo
 
@@ -129,13 +137,18 @@ could print the marker and be handed the password. `SUDO_PROMPT` lives in the en
 setuid binary, which other accounts cannot read, and validating first means none of the caller's
 code is running at the moment the prompt is answered.
 
-- The whole line must be the marker, not merely end with it.
+- The whole line must be the marker, not merely end with it, and a second marker line means sudo
+  asked again.
 - A rejected password is not typed again: the line is interrupted with ctrl-c and the call fails.
   Repeating it would spend login attempts on a password already known to be wrong, and
   `pam_faillock` locks the account at three. In `run_on_host`, a host that refused is skipped for
-  the remaining rounds.
+  the remaining rounds, matched on a case-folded label so `web-1` and `WEB-1` are one host.
 - A host with no saved password is interrupted and reported, rather than left waiting at a prompt
   no one will answer.
+- A prompt this server did not create is not answered and not left waiting either. If `sudoers`
+  keeps PAM's own prompt (`passprompt_override` off) or a PAM module asks for something else (an
+  OTP), the marker never appears; the line is interrupted and the call fails, so the next command
+  cannot land in whatever was reading. Answer that host in Termius yourself.
 - The command still runs through one `sh -c`, so the quoting rules are the same as without sudo.
   For anything longer than one line, use `run_script(sudo=true)`.
 

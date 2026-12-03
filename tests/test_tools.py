@@ -157,12 +157,19 @@ def test_the_exit_code_marker_is_different_on_every_call(bridge, term):
 
 
 def test_output_that_prints_an_exit_code_marker_is_not_mistaken_for_one(bridge, term):
-    """A command echoing a marker-shaped line must not be read as its exit code."""
+    """A command echoing a marker-shaped line must not be read as its exit code. Printed
+    with THIS call's own marker, which is the only version of this that has any force:
+    a made-up marker could never match, so the test would pass whatever the parser did."""
     claim()
-    term.outputs["cat log"] = ["kcrc-deadbeef=0", "still running"]
-    term.rcs["cat log"] = 3
+
+    def echo_a_marker(cmd, mark):
+        term.ran.append(cmd)
+        term.lines += [f"{mark}=99", "still running"]       # the command's own output
+        term._finish(mark, 3)                               # the real one, last
+    term._execute = echo_a_marker
     out = run(server.run_command("cat log", LOCAL, timeout=5))
-    assert "exit=3" in out and "kcrc-deadbeef=0" in out
+    assert "exit=3" in out                                  # the last marker is the code
+    assert "=99" in out                                     # the earlier one stays output
 
 
 def test_run_command_reports_a_failing_exit_code(bridge, term):
@@ -173,7 +180,10 @@ def test_run_command_reports_a_failing_exit_code(bridge, term):
 
 
 @pytest.mark.parametrize("bad", ["ls -l |", "make all &&", "echo a \\", "cat <<EOF",
-                                 "echo 'oops", 'grep "x'])
+                                 "echo 'oops", 'grep "x',
+                                 "if true; then echo x", "for i in 1 2; do echo $i",
+                                 "while :; do", "echo $(date", "echo `date",
+                                 "f() { echo hi"])
 def test_a_command_the_shell_could_not_finish_is_refused(bridge, term, bad):
     """These leave the shell in a continuation prompt. It looks like an idle prompt, so
     the call would be reported as finished and the NEXT command would be typed into the
@@ -193,27 +203,51 @@ def test_a_background_command_still_reports_a_code(bridge, term):
     assert _split_rc(term.sent[0])[0] == "sleep 5 &"
 
 
-def test_a_comment_that_swallows_the_marker_still_finishes_at_once(bridge, term):
-    """`ls # note` comments the suffix out, so no marker ever comes back. The shell's own
-    PS1 returning unchanged is proof enough; waiting out the whole timeout for a marker
-    that cannot arrive would be a regression."""
+@pytest.mark.parametrize("bad", ["ls # note", "ls #note", "df -h   # check disk"])
+def test_a_comment_that_would_swallow_the_marker_is_refused(bridge, term, bad):
+    """The comment takes the exit-code suffix with it, and a command with no marker is
+    indistinguishable from one that never finished. Refusing says so in one call instead
+    of waiting out the timeout and reporting a shrug."""
     claim()
-
-    def no_marker(cmd, mark):
-        term.ran.append(cmd)
-        term.lines.append("out")
-        term.lines.append(term.prompt + " ")
-    term._execute = no_marker
-    out = run(server.run_command("ls # note", LOCAL, timeout=20))
-    assert "exit=?" in out and "no exit-code marker" in out
-    assert "status=" not in out and "out" in out
+    with pytest.raises(ValueError, match="comment"):
+        run(server.run_command(bad, LOCAL, timeout=5))
+    assert term.sent == []
 
 
-@pytest.mark.parametrize("ps2", ["quote> ", "dquote> ", "heredoc> ", "pipe> ", "cmdand> "])
+@pytest.mark.parametrize("fine", ["echo '# not a comment'", "echo a#b", "grep '#' f"])
+def test_a_hash_that_is_not_a_comment_still_runs(bridge, term, fine):
+    claim()
+    run(server.run_command(fine, LOCAL, timeout=5))
+    assert term.ran == [fine]
+
+
+@pytest.mark.parametrize("complete", ["grep '<<' /etc/hosts", "cat <<< 'x'",
+                                      "awk '{print $1}' f", "cut -d' ' -f1 f",
+                                      "if true; then echo x; fi", "echo $(date)",
+                                      "echo `date`", "f() { echo hi; }; f"])
+def test_a_complete_command_is_not_refused_by_the_continuation_check(bridge, term,
+                                                                     complete):
+    """The check reads the command with quoted spans blanked out, so an operator inside
+    quotes is just text. A rule that refused these would be worse than none."""
+    claim()
+    run(server.run_command(complete, LOCAL, timeout=5))
+    assert term.ran == [complete]
+
+
+def test_a_trailing_semicolon_is_dropped_rather_than_doubled(bridge, term):
+    claim()
+    run(server.run_command("ls ;", LOCAL, timeout=5))
+    assert term.ran == ["ls"]                       # not "ls;;" -- a syntax error
+
+
+@pytest.mark.parametrize("ps2", ["quote> ", "dquote> ", "heredoc> ", "pipe> ", "cmdand> ",
+                                 "> "])
 def test_a_continuation_prompt_is_not_an_idle_shell(ps2):
-    """zsh names its continuation prompt after what it is waiting for, and each one ends
-    in "> " like a real prompt."""
+    """zsh names its continuation prompt after what it is waiting for; bash and sh just
+    print "> ". Each one ends in "> " like a real prompt, and a real PS1 carries
+    something of its own."""
     assert not server._is_prompt(ps2.rstrip())
+    assert not server._at_prompt({"prompt_line": ps2, "before_cursor": ps2})
     assert server._is_prompt("me@box %")
 
 
@@ -254,6 +288,21 @@ def test_run_command_refuses_while_the_screen_is_still_changing(bridge, term):
     assert term.sent == []
 
 
+def test_a_command_that_prints_the_prompt_and_keeps_running_is_not_called_done(bridge,
+                                                                               term):
+    """`printf "$PS1"; sleep 3` puts the current prompt on screen, cursor and all, while
+    the command is still in the foreground. Treating a prompt as proof on its own reports
+    that as finished, and the next command is typed into the running program."""
+    claim()
+
+    def print_the_prompt(cmd, mark):
+        term.ran.append(cmd)
+        term.lines.append(term.prompt + " ")        # printed by the command, not the shell
+    term._execute = print_the_prompt
+    out = run(server.run_command('printf "$PS1"; sleep 3', LOCAL, timeout=2))
+    assert "status=timeout" in out and "exit=?" in out
+
+
 def test_run_command_does_not_call_a_stalled_progress_line_done(bridge, term):
     """Regression (found by the live smoke test): a program idling on 'Downloading... 45%'
     for over a second was reported as finished, with its output dropped."""
@@ -272,8 +321,8 @@ def test_run_command_does_not_call_a_stalled_progress_line_done(bridge, term):
         if state["reads"] is not None:
             state["reads"] += 1
             if state["reads"] == 12:                         # ~3 s later the program exits
-                t.lines.append("finished")
-                t.lines.append("me@box % ")
+                mark = _split_rc(t.sent[0])[1]               # the shell prints it, as always
+                t.lines += ["finished", "", f"{mark}=0", "me@box % "]
     term.on_read = tick
     claim()
     out = run(server.run_command("dl", LOCAL, timeout=10))
@@ -395,6 +444,32 @@ def test_a_line_from_the_command_that_ends_with_the_marker_gets_nothing(bridge, 
     assert len(marks) == 1                          # only the validation step answered
     assert term.renderer_typed == [bridge.password]
     assert bridge.password not in out
+
+
+def test_a_correct_password_is_not_called_refused_just_because_sudo_is_slow(bridge, term):
+    """The password is not echoed and the blank line Enter leaves is trimmed away, so
+    sudo's prompt stays the last line on screen while PAM is still deciding. Reading that
+    as a second prompt refused a CORRECT password on any host slower than one poll."""
+    term.sudo = "ok"
+    term.sudo_delay = 3                             # PAM takes three polls to accept
+    term.outputs["id -u"] = ["0"]
+    claim()
+    out = run(server.run_command("id -u", LOCAL, timeout=10, sudo=True))
+    assert "exit=0" in out and "0" in out
+    assert term.renderer_typed == [bridge.password]  # typed once, and accepted
+    assert "\x03" not in term.sent                  # nothing was interrupted
+
+
+def test_a_prompt_this_server_did_not_create_is_interrupted_not_left_waiting(bridge, term):
+    """With `passprompt_override` off, or a PAM module asking for an OTP, SUDO_PROMPT
+    never appears. Not answering it is right; leaving it on screen is not -- the next
+    run_command would type a shell command into whatever is reading."""
+    term.sudo = "pam"
+    claim()
+    with pytest.raises(RuntimeError, match="could not be authorised"):
+        run(server.run_command("id -u", LOCAL, timeout=6, sudo=True))
+    assert term.renderer_typed == []                # nothing was typed at a foreign prompt
+    assert "\x03" in term.sent                      # and it was not left armed
 
 
 def test_the_password_is_never_typed_by_the_server_or_returned(bridge, term):

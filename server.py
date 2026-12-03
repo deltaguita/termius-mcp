@@ -54,7 +54,11 @@ PROMPT_PS2 = re.compile(r"^(quote|dquote|bquote|heredoc(\s+\S+)?|pipe|cmdand|cmd
 
 
 def _is_prompt(line: str) -> bool:
-    if not line or PROMPT_PS2.match(line.strip()):
+    # A line that is nothing but "> " is bash's and sh's continuation prompt. A real PS1
+    # carries something of its own (a user, a host, a path), so this costs nothing and
+    # keeps the next command out of an unfinished one.
+    stripped = line.strip() if line else ""
+    if not line or stripped == ">" or PROMPT_PS2.match(stripped):
         return False
     return bool(PROMPT_TAIL.search(line) or PROMPT_OMZ.match(line))
 
@@ -479,17 +483,16 @@ def _sweep_markers(sessions: list[dict], partial: bool = False) -> None:
                     continue
                 finally:
                     os.close(fd)
-            elif f.suffix == ".claim":
-                # A claim is another session's live state. Take it only when it is ours,
-                # or when its owner is gone / idle past the limit: the tab list this
-                # sweep ran against was read a moment ago, and a claim written since
-                # then belongs to a session that is working right now.
+            else:
+                # A live claim means the tab is not gone at all: it was opened after the
+                # tab list this sweep ran against was read, and a session is working in
+                # it right now. Taking its .claim would free a tab someone holds; taking
+                # its .opened would make _reuse_tab stop recognising the tab, so the next
+                # connect_host opens a duplicate.
                 with _claims_mutex():
                     c = _read_claim(f.stem)     # None once dead or idled out
                     if c is None or _mine(c):
                         f.unlink(missing_ok=True)
-            else:
-                f.unlink(missing_ok=True)
         except OSError:
             continue
 
@@ -882,17 +885,21 @@ async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
                 await asyncio.sleep(interval)
             for name in names:
                 tag = name if repeat == 1 else f"{name} round {rnd}/{repeat}"
-                if name in sudo_dead:
+                # Keyed on the label as the host resolver reads it, so "web-1" and
+                # "WEB-1" in one call are the same host and not two tries at the same
+                # account's password.
+                key = name.strip().lower()
+                if key in sudo_dead:
                     failed += 1
-                    blocks.append(f"=== {tag} SKIPPED: {sudo_dead[name]}")
+                    blocks.append(f"=== {tag} SKIPPED: {sudo_dead[key]}")
                     continue
                 try:
                     out, s = await _run_one_host(name, command, timeout, sudo, claimed)
                 except SudoRefused as e:
                     failed += 1
                     blocks.append(f"=== {tag} FAILED: {e}")
-                    sudo_dead[name] = (f"sudo was refused on this host in round {rnd}; the "
-                                       "password was not typed again")
+                    sudo_dead[key] = (f"sudo was refused on this host in round {rnd}; the "
+                                      "password was not typed again")
                     continue
                 except Exception as e:          # one host must not take the others down
                     failed += 1
@@ -957,16 +964,19 @@ async def _target(host: str | None, session: str | None, timeout: int, keep: boo
         raise ValueError("pass exactly one of host= (a saved Termius host, connected for "
                          "you) or session= (a tab this session already claimed)")
     tid = None
-    if host is not None:
-        r = await _connect_tab(host, probe=False,
-                               wait=min(CONNECT_WAIT_MAX, max(10, timeout)))
-        # Same rule as run_on_host: release only a claim this call created.
-        tid = r["s"]["id"] if r.get("new_claim") else None
-        if not r["s"]["connected"]:
-            raise RuntimeError(f"tab {r['s']['id'][:8]} opened but never connected "
-                               "(host-key or password prompt? read_terminal)")
-        session = r["s"]["id"][:8]
     try:
+        if host is not None:
+            r = await _connect_tab(host, probe=False,
+                                   wait=min(CONNECT_WAIT_MAX, max(10, timeout)))
+            # Same rule as run_on_host: release only a claim this call created. Set
+            # before the connected check, so a tab that never comes up does not leave
+            # this call's claim sitting on it for the next quarter of an hour.
+            if r.get("new_claim"):
+                tid = r["s"]["id"]
+            if not r["s"]["connected"]:
+                raise RuntimeError(f"tab {r['s']['id'][:8]} opened but never connected "
+                                   "(host-key or password prompt? read_terminal)")
+            session = r["s"]["id"][:8]
         async with Page() as p:
             s = await _resolve(p, tid[:8] if tid else session, strict=True)
             async with _tab_lock(s):
@@ -1146,8 +1156,15 @@ async def run_script(script: str | None = None, local_path: str | None = None,
     shebang = text.startswith("#!")
     remote = f"/tmp/.kc-{uuid.uuid4().hex[:8]}.sh"
     q = shlex.quote(remote)
-    runner = (q if shebang and not interpreter
-              else f"{shlex.quote(interpreter) if interpreter else 'sh'} {q}")
+    if shebang and not interpreter:
+        runner = q
+    else:
+        # Quote each word, not the whole string: `interpreter="python3 -u"` is a command
+        # with a flag, and quoting it whole looks for a file called "python3 -u".
+        words = shlex.split(interpreter) if interpreter else ["sh"]
+        if not words:
+            raise ValueError("interpreter is empty")
+        runner = " ".join(shlex.quote(w) for w in words) + f" {q}"
     async with _target(host, session, timeout, keep) as (p, s):
         try:
             await _put_bytes(p, s, text.encode(), remote, min(timeout, 120))
@@ -1340,26 +1357,91 @@ def _rc_re(mark: str) -> re.Pattern:
 # Shapes that leave the shell in a continuation (PS2) instead of running: the suffix
 # would become part of a heredoc or a string, the call would look finished, and the NEXT
 # command would be typed into the continuation and run as something nobody asked for.
-OPEN_TAIL = ("|", "\\", "&&")
+# A trailing backslash is not here: shlex already rejects a dangling escape, and it can
+# tell `echo foo\\` (complete, prints a backslash) from `echo foo\` (a continuation).
+OPEN_TAIL = ("|", "&&")
+# A compound command and the word that closes it.
+COMPOUND = {"if": "fi", "for": "done", "while": "done", "until": "done",
+            "case": "esac", "select": "done"}
+# A word that can only be followed by more of the command.
+DANGLING = {"then", "else", "elif", "do", "in", "{", "!", "&&", "||", "|"}
+
+
+def _unquoted(command: str) -> str:
+    """The command with everything inside quotes, and every escaped character, blanked
+    out. Not a shell parser: it only has to be right about which operators and brackets
+    are live, so that `awk '{print $1}'` does not read as an unclosed brace."""
+    out, quote, esc = [], None, False
+    for ch in command:
+        if esc:
+            out.append(" ")
+            esc = False
+        elif ch == "\\" and quote != "'":
+            out.append(" ")
+            esc = True
+        elif quote:
+            out.append(" ")
+            if ch == quote:
+                quote = None
+        elif ch in "'\"":
+            out.append(" ")
+            quote = ch
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+HEREDOC = re.compile(r"(?<!<)<<(?!<)")  # `<<<` is a here-string: complete, not a heredoc
+COMMENT = re.compile(r"(?:^|\s)#")      # `#` only starts a comment at the start of a word
+
+
+def _incomplete(bare: str) -> str | None:
+    """Why the shell would wait for more of this command, or None if it would run it.
+    Takes the command with quoted spans already blanked out."""
+    if bare.count("`") % 2:
+        return "a backtick is still open"
+    for opener, closer, what in (("(", ")", "a `(` or `$(` is still open"),
+                                 ("{", "}", "a `{` is still open")):
+        if bare.count(opener) > bare.count(closer):
+            return what
+    words = bare.replace(";", " ").split()
+    if words:
+        if words[-1] in DANGLING:
+            return f"it ends on {words[-1]!r}"
+        closer = COMPOUND.get(words[0])
+        if closer and closer not in words:
+            return f"{words[0]!r} is never closed by {closer!r}"
+    return None
 
 
 def _with_rc(command: str, mark: str) -> str:
-    """What to type so the shell reports the exit code. Refuses a command that cannot
-    come back to a prompt on its own."""
+    """What to type so the shell reports the exit code. Refuses a command the shell could
+    not finish on its own, and one whose own comment would swallow the marker."""
     base = command.rstrip()
-    if base.endswith(OPEN_TAIL):
-        raise ValueError(f"this command ends in {base[-2:].strip()!r}, so the shell would "
-                         "sit in a continuation prompt waiting for the rest of it, and the "
-                         "next command would be typed into that. Send one complete command, "
-                         "or put the whole thing in run_script.")
     try:
-        tokens = shlex.split(command)
+        shlex.split(command)
     except ValueError as e:                     # unbalanced quote, dangling backslash
         raise ValueError(f"this command is not complete ({e}), so the shell would wait for "
                          "the rest of it. Quote it fully, or use run_script.") from None
-    if any(t.startswith("<<") for t in tokens):
+    # Every test below reads the command with quoted spans and escaped characters blanked
+    # out, so `grep '<<' file`, `awk '{print $1}'` and `echo '# x'` are what they are.
+    # shlex cannot be used for this: in non-POSIX mode (the only one that keeps quotes)
+    # it does not handle a quote inside a word, and `cut -d' ' -f1` alone defeats it.
+    bare = _unquoted(command)
+    unfinished = (f"this command ends in {base[-2:].strip()!r}" if base.endswith(OPEN_TAIL)
+                  else _incomplete(bare))
+    if unfinished:
+        raise ValueError(f"{unfinished}, so the shell would sit in a continuation prompt "
+                         "waiting for the rest of it, and the next command would be typed "
+                         "into that. Send one complete command, or put the whole thing in "
+                         "run_script.")
+    if HEREDOC.search(bare):
         raise ValueError("a heredoc leaves the shell in a continuation prompt; put the "
                          "script in run_script, or the text in put_file, instead.")
+    if COMMENT.search(bare):
+        raise ValueError("a comment would swallow the exit-code marker, and then there is "
+                         "no way to tell this command apart from one that never finished. "
+                         "Drop the comment.")
     if base.endswith("&"):                      # background: no `;` after `&`
         return base + f" printf '\\n{mark}=%s\\n' $?"
     base = base[:-1].rstrip() if base.endswith(";") else base
@@ -1457,7 +1539,7 @@ async def _run_locked(p: Page, s: dict, command: str, timeout: int,
     await p.call("input", s["id"], "\r")
     start = echo_end + 1
     status, last, stable = "timeout", None, 0
-    answered = False
+    answered = 0                        # how many sudo prompts have been answered
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     while loop.time() < deadline:
@@ -1471,7 +1553,15 @@ async def _run_locked(p: Page, s: dict, command: str, timeout: int,
         # must BE the marker: `endswith` would hand the password to anything that prints
         # a line ending in it, and the marker is not a secret. Read from after the echo,
         # so the marker in the typed command line cannot trigger it either.
-        if sudo_mark and tail.strip() == sudo_mark:
+        #
+        # Counted, not flagged: typing the password leaves sudo's prompt on screen (the
+        # password is not echoed, and the blank line the Enter makes is trimmed away), so
+        # "the marker is the last line" stays true while PAM is still checking. A flag
+        # read that as a second prompt and refused a CORRECT password on any host that
+        # took longer than one poll. A real re-prompt prints the marker AGAIN, on its own
+        # new line, after "Sorry, try again."
+        prompts = sum(1 for ln in cur if ln.strip() == sudo_mark) if sudo_mark else 0
+        if prompts > answered:
             if answered:
                 await p.call("input", s["id"], "\x03")      # ctrl-c: never type it twice
                 raise SudoRefused("sudo asked again, so the password Termius has saved for "
@@ -1484,22 +1574,21 @@ async def _run_locked(p: Page, s: dict, command: str, timeout: int,
                 raise RuntimeError(f"sudo needs a password and none could be typed: {e}. "
                                    "The command was interrupted; answer it in Termius, or "
                                    "run a command that does not need sudo.") from None
-            answered, stable, last = True, 0, None
+            answered, stable, last = prompts, 0, None
             continue
         # A prompt-looking last line only counts when the cursor really sits after a
         # prompt: "Downloading... 45%" stays on screen unchanged for seconds while the
         # program is still running, and used to be reported as done. The marker has to
         # be there too: a continuation prompt is a prompt by every other test, and
         # calling that done gets the NEXT command typed into the continuation.
-        # The shell's own PS1, back exactly as it was before the command, is proof enough
-        # on its own: a continuation prompt is a different string. The weaker test -- a
-        # line that merely LOOKS like a prompt -- also needs the marker, because that is
-        # what a continuation prompt passes, and calling it done gets the next command
-        # typed into the continuation.
-        if cur and (tail == prompt
-                    or (_at_prompt(data) and stable >= 4
-                        and (rc_re is None
-                             or any(rc_re.match(ln.strip()) for ln in cur)))):
+        # Finished means the marker came back. A prompt on screen is not enough by
+        # itself: a continuation prompt is a prompt by every other test, and a command
+        # that prints the current PS1 and keeps running (`printf "$PS1"; sleep 3`) looks
+        # exactly like one that returned -- and then the next command is typed into a
+        # program that is still in the foreground. Nothing legitimate loses its marker
+        # now that a swallowing comment is refused up front.
+        if cur and (rc_re is None or any(rc_re.match(ln.strip()) for ln in cur)) \
+                and (tail == prompt or (_at_prompt(data) and stable >= 4)):
             status = "done"
             break
         if stable >= 8 and tail.endswith((":", "?", "]")):
@@ -1539,11 +1628,21 @@ async def _sudo_preauth(p: Page, s: dict, timeout: int) -> None:
     mark = f"kcsudo-{uuid.uuid4().hex[:8]}"
     out = await _run_one(p, s, _sudo_preauth_cmd(mark), max(5, min(timeout, 60)),
                          sudo_mark=mark)
-    if out["status"] != "done" or out["rc"] not in (0, None):
+    if out["status"] != "done" or out["rc"] != 0:
+        # Interrupt whatever it is sitting on. `sudoers` can keep PAM's own prompt
+        # instead of SUDO_PROMPT (passprompt_override off), and a PAM module can ask for
+        # something else entirely (an OTP). The password is correctly not typed at a
+        # prompt we did not create -- but leaving that prompt on screen means the next
+        # run_command types a shell command into it, which is both a wasted login
+        # attempt and a command going somewhere nobody meant it to go.
+        with contextlib.suppress(Exception):
+            await p.call("input", s["id"], "\x03")
         tail = " / ".join(out["body"][-2:]) or "(no output)"
         raise SudoRefused(f"sudo could not be authorised on {s['name']} "
-                          f"(exit={out['rc']}, status={out['status']}): {tail}. Nothing "
-                          "was run as root, and the password will not be typed again.")
+                          f"(exit={out['rc']}, status={out['status']}): {tail}. The line "
+                          "was interrupted, nothing was run as root, and the password will "
+                          "not be typed again. If the host asks for something other than a "
+                          "password (an OTP), answer it in Termius yourself.")
 
 
 async def _exec(p: Page, s: dict, command: str, timeout: int, sudo: bool = False) -> dict:

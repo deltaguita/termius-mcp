@@ -28,7 +28,14 @@
   marker and be handed the password; validating first also means none of the caller's code is
   running when the prompt is answered. A rejected password is not typed a second time (ctrl-c, then
   an error), a host that refused it is skipped for the rest of a `repeat` run, and a host with no
-  saved password is interrupted instead of left hanging at the prompt.
+  saved password is interrupted instead of left hanging at the prompt. A prompt this server did
+  not create -- `sudoers` keeping PAM's own prompt, or a PAM module asking for an OTP -- is not
+  answered, and the line is interrupted rather than left waiting, so the next command cannot be
+  typed into whatever was reading. The prompt is recognised by counting how many times the marker
+  appears on its own line, not by a flag: typing the password leaves sudo's prompt on screen while
+  PAM is still deciding, and a flag read that as a second prompt and refused a correct password on
+  any host that took longer than one poll. A refusal is remembered per host under a case-folded
+  label, so `["web-1", "WEB-1"]` in one call is one host and one attempt.
 - `connect_host` probes a new tab and reports `os`, `kernel`, `arch`, `shell` and the iproute2
   version, so commands can be written for the userland that is really there (`probe=false` skips
   it). `/etc/os-release`, `/etc/redhat-release` and `uname` are tried in turn.
@@ -47,13 +54,19 @@
   that is parsed out of the output again; the nonce is per call, so a command whose own output
   prints a marker-shaped line cannot be read as an exit code.
 - A command the shell could not finish on its own is refused instead of typed: one ending in `|`,
-  `&&`, `||` or `\`, an unbalanced quote, or a heredoc. All of them leave the shell in a
-  continuation prompt, which passes every other test for an idle prompt, so the call would be
-  reported as finished and the next command would be typed into the continuation and run as
-  something nobody asked for. zsh's named continuation prompts (`quote> `, `heredoc> `, ...) are
-  no longer read as prompts either, and a command is only called done on a prompt it recognises
-  by appearance if the exit-code marker is there too. A background `&` keeps working: the marker
-  follows it without the `;`.
+  `&&` or `||`, an unbalanced quote or escape, a heredoc, an unclosed `$(`, backtick or `{`, a
+  compound command with no `fi` / `done` / `esac`, or one ending on a word like `then` or `do`.
+  All of them leave the shell in a continuation prompt, which passes every other test for an idle
+  prompt, so the call would be reported as finished and the next command would be typed into the
+  continuation and run as something nobody asked for. A comment is refused for a related reason:
+  it swallows the exit-code suffix, leaving no way to tell the command apart from one that never
+  finished. The checks read the command with quoted spans and escapes blanked out, so
+  `grep '<<' file`, `awk '{print $1}'`, `cat <<< 'x'` and `echo '# x'` are not affected.
+- A command is only called finished when its exit-code marker comes back. A prompt on screen is
+  not proof on its own: zsh's named continuation prompts (`quote> `, `heredoc> `) and the bare
+  `> ` of bash and sh are no longer read as prompts, and a command that prints the current PS1
+  and keeps running (`printf "$PS1"; sleep 3`) used to be reported as finished while it still had
+  the terminal. A background `&` keeps working: the marker follows it without the `;`.
 - Only a claim that the call itself created is released. `connect_host` followed by `run_on_host`
   or `put_file(host=...)` on the same host used to leave the caller's own tab unclaimed, and
   another session could take it in the gap.
@@ -69,7 +82,13 @@
 - `remote_path`, `mode`, `args` and `interpreter` reject newlines, as `run_command` already did.
 - Nothing is swept from the lock directory while more than one Termius main window is open: a tab
   alive in the window this server cannot see is indistinguishable from a tab that is gone. A
-  `.claim` is only ever collected when it is this session's own or its owner is dead or idled out.
+  marker is only collected when its tab has no live claim -- a claim written since the tab list
+  was read belongs to a session working in that tab right now, and taking its `.opened` would
+  stop `_reuse_tab` recognising the tab and open a duplicate behind it.
+- `interpreter` is split into words and each quoted, so `interpreter="python3 -u"` is a command
+  with a flag rather than a file of that name.
+- A `host=` transfer that opens a tab which never connects releases the claim it just made,
+  instead of leaving it on the tab for the fifteen-minute idle window.
 - Marker files in the lock directory are created 0600 (`.opened` was 0644) by an atomic write, and
   markers for tabs Termius no longer has are swept on every connect. A `.lock` is deleted only when
   `flock` shows that nobody holds it.

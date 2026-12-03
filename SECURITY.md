@@ -20,7 +20,9 @@ This is a larger exposure than anything the agent itself can do.
 | Agent reads the host's password through `sudo=true` | Termius types it inside its own renderer; the bridge returns neither the password nor its length, and the server never holds it |
 | A command harvesting that password with a prompt of its own | The password is answered during a `sudo -v` of its own, before the caller's command exists, and only for a line that IS this call's marker; the command itself then runs under `sudo -n`, which never prompts |
 | Another local user reading the marker and forging the prompt | The marker goes in `SUDO_PROMPT`, not in `sudo -p`: a setuid binary's environment is not readable by other accounts, while its argv is |
-| A wrong password retried until the account locks out | Typed once per call, and a host that refused it is skipped for the rest of a `repeat` run |
+| A wrong password retried until the account locks out | Typed once per call, and a host that refused it is skipped for the rest of a `repeat` run, matched on a case-folded label |
+| A prompt this server did not create left waiting for the next command | PAM's own prompt or an OTP request is not answered and not left armed either: the line is interrupted and the call fails |
+| A command reported as finished while it still has the terminal | Finished means the exit-code marker came back; a prompt on screen is not proof, and a continuation prompt is not read as a prompt at all |
 | One host's password typed at another host's prompt | The bridge matches the saved host on `local_id` only, and refuses when that record has no password of its own |
 | Agent connects to a host of its own choosing | `connect_host` and `run_on_host` open connections, but only to hosts already saved in Termius, with Termius' own credentials; `TERMIUS_CONNECT_ALLOW` narrows that to a list you set |
 | Two agents typing into one tab at the same instant | Per-tab cross-process lock; second caller refused |

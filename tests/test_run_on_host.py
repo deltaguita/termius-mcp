@@ -123,10 +123,25 @@ def test_a_multiline_command_is_refused_with_a_pointer_to_run_script(rb):
 
 
 def test_sudo_is_passed_through_per_host(rb):
+    """Asserting only that the command ran would pass with sudo dropped on the floor, so
+    the host here needs a password: the proof is that it was asked for and typed."""
+    rb.sudo_mode = "ok"
     rb.term_outputs = {"id -u": ["0"]}
     out = run(server.run_on_host(["web-1"], "id -u", timeout=5, sudo=True))
     tab = opened(rb, "web-1")[0]
+    assert tab.ran[0].startswith("SUDO_PROMPT=")        # validated first
     assert tab.ran[-1] == "id -u" and "exit=0" in out
+    assert tab.renderer_typed == [rb.password]
+
+
+def test_the_same_host_spelled_two_ways_is_only_asked_for_a_password_once(rb):
+    """`["web-1", "WEB-1"]` is one host and one account. Keying the refusal on the raw
+    string spends a second login attempt on a password already known to be wrong."""
+    rb.sudo_mode = "bad"
+    out = run(server.run_on_host(["web-1", "WEB-1"], "id -u", timeout=6, sudo=True))
+    tabs = opened(rb, "web-1")
+    assert sum(len(t.renderer_typed) for t in tabs) == 1
+    assert "SKIPPED" in out
 
 
 def test_a_refused_sudo_password_is_not_typed_again_in_a_later_round(rb):
