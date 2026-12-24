@@ -78,7 +78,7 @@ What that means in practice:
 | Background tabs | Tabs are located through Termius' terminal pool, so tabs that are not on screen can be read and typed into (verified by simulation; see SECURITY.md) |
 | Tool annotations | Read tools are marked read-only, `run_command` destructive, so a client can auto-approve only the safe ones |
 
-Not included: opening a local terminal or a new window, connecting to an address that is not a saved host, closing tabs, resizing.
+Not included: opening a local terminal or a new window, connecting to an address that is not a saved host, resizing.
 
 ## Tools
 
@@ -89,6 +89,7 @@ Not included: opening a local terminal or a new window, connecting to an address
 | `list_terminal_sessions()` | read | Open tabs: id prefix, name, protocol, address, connection state, `active`, `background`, claim owner |
 | `read_terminal(session?, lines=40, scrollback=false, new_only=false)` | read | Last `lines` lines of the screen, the whole history (capped at 200 lines), or only what appeared since this session's previous read of that tab |
 | `connect_host(host, dry_run=false, wait=30, new_tab=false, probe=true)` | **execute** | For the saved host whose label equals `host` (case-insensitive): reuse a connected tab of that host that this session's previous `connect_host` opened and that is unclaimed or already yours, and claim it; otherwise open a new tab, wait up to `wait` s (max 120) for the connection and claim it. A tab held by another session is never taken and no duplicate is opened behind it (the call fails and names the holder). Several free tabs are ambiguous and fail. `new_tab=true` always opens a separate tab. `dry_run` opens and claims nothing and reports whether it would reuse or open. A new tab is probed for `os`, `kernel`, `arch`, `shell` and iproute2 version unless `probe=false`; a tab that never connects is classified from its own text |
+| `close_terminal(sessions?)` | **execute** | With no arguments, closes nothing and lists the tabs that may be closed. With ids, closes those. Only tabs an agent opened, by this session or one that has ended; never one a human opened, one another session claimed, or one with a command running or text typed |
 | `claim_terminal(session)` | claim | Take exclusive input rights on a tab |
 | `release_terminal(session)` | claim | Give them up (only the owner can) |
 | `send_text(text, session)` | input | Type text without pressing Enter; rejects newlines |
@@ -266,7 +267,7 @@ host, identity, SSH key, hardware key and known-host records do not appear in an
    }
    ```
 
-   Auto-approve only the read tools. Leave `connect_host`, `claim_terminal`, `release_terminal`,
+   Auto-approve only the read tools. Leave `connect_host`, `close_terminal`, `claim_terminal`, `release_terminal`,
    `send_text`, `send_key`, `run_command`, `run_on_host`, `run_script`, `put_file` and `get_file`
    on manual approval so a human sees each command before it runs.
 
@@ -304,6 +305,7 @@ uv run --script tests/smoke_live.py "Local Terminal"
 | `tests/test_claims_and_locks.py` | Claim ownership, dead owner, idle expiry, corrupt claim file, cross-process lock, lock released on crash, lock directory permissions |
 | `tests/test_tools.py` | Every input tool refused without a claim and nothing typed; target resolution and the capped wrong-id hint; `run_command` returning the exit code without the command text, a per-call marker, output that prints a marker-shaped line, the unambiguous incomplete commands refused before anything is typed, a command that does not finish blocking the tab and only a ctrl-c that restores a clean prompt unblocking it, continuation prompts not read as idle shells, a comment that swallows the marker refused, a stalled progress line not mistaken for completion; sudo validated in a command of its own with the marker out of argv, a prompt that merely ends with the marker left alone, a rejected password not retyped, a host with no saved password interrupted, and the password absent from everything the server typed or returned; claim not stolen when a command outlives its claim |
 | `tests/test_connect.py` | `connect_host`: reuses a tab this session opened itself (registry), never a human-opened tab, another session's tab or one claimed elsewhere, `list_terminal_sessions` shows who opened a tab, `new_tab` always opens, opens and claims only the new tab, unknown/duplicate labels and allow-list refused before anything opens, dry run opens nothing, several windows refused, no-new-tab / ambiguous tabs not claimed, a tab opened earlier by a human never taken; the host probe across four shells and three release files; a failed connect classified per layer, and an empty tab read as dropped packets rather than sent to `read_terminal` |
+| `tests/test_close.py` | `close_terminal`: lists without closing, closes only agent-opened idle tabs, and refuses human, claimed, busy, blocked, on-screen and same-named ones |
 | `tests/test_run_on_host.py` | One call covering several hosts in order and never in parallel, one host failing without stopping the rest, a blocked tab failing only its own host, tabs reused on a second round, `repeat`/`interval` rounds and their single sleep, `keep` leaving claims in place, a claim the caller already held not released, a host that refused sudo skipped for the remaining rounds |
 | `tests/test_files.py` | `put_file` / `get_file` / `run_script` against a tab whose commands really run through `/bin/sh`, exit-code suffix included: a payload with quotes, `$VAR`, backticks, CJK and emoji returned byte for byte, md5 compared on both sides with a `command -v md5sum` branch, a same-length corruption and a truncated download refused, a growing log still checksumming, destination and staging file created 0600 and an explicit `mode` still applied, nothing left in `/tmp` when an upload fails, a step with no exit code treated as a failure, newlines refused in every parameter |
 | `tests/test_hygiene.py` | Markers written 0600 by an atomic write, markers of vanished tabs swept, a `.lock` someone still holds never deleted, a live session's claim never collected and a dead owner's still collected, nothing swept at all while a second Termius window hides part of the tab list, `claims.mutex` and `connect.lock` untouched |

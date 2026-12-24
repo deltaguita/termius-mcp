@@ -345,6 +345,8 @@ def test_the_base64_decode_falls_back_to_the_bsd_spelling(sh, tmp_path, monkeypa
     (fake_bin / "base64").write_text(
         '#!/bin/sh\n'
         'if [ "$1" = "-d" ]; then echo "base64: illegal option -- d" >&2; exit 1; fi\n'
+        # GNU has no -D, so this passes on Linux too
+        f'if [ "$1" = "-D" ]; then shift; exec {real} -d "$@"; fi\n'
         f'exec {real} "$@"\n')
     os.chmod(fake_bin / "base64", 0o755)
     monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ['PATH']}")

@@ -277,6 +277,35 @@
       return { label: h.label || null, address: h.address || null, dry_run: !!dryRun };
     },
 
+    // Close the tab holding one session, through the tab strip's own onCloseTab: the same
+    // path as clicking its x. Only a tab that holds exactly this terminal; one inside a
+    // workspace (split view) would take other terminals down with it.
+    closeTab(id) {
+      const st = state();
+      const tabs = (st.terminal.tabs || []).filter(t => t && t.terminalId === id);
+      if (tabs.length !== 1) throw new Error(`${tabs.length} Termius tabs hold this session; nothing was closed`);
+      const tabId = tabs[0].id;
+      for (const w of Object.values((st.workspace && st.workspace.all) || {})) {
+        const s = JSON.stringify(w) || '';
+        if (s.includes(tabId) || s.includes(id)) throw new Error('this tab is part of a split view; close it in Termius');
+      }
+      const root = document.getElementById('root');
+      const key = root && Object.keys(root).find(k => k.startsWith('__reactContainer'));
+      const queue = key ? [root[key]] : [];
+      for (let i = 0; i < queue.length && i < 60000; i++) {
+        const f = queue[i];
+        if (!f) continue;
+        const p = f.memoizedProps;
+        if (p && typeof p.onCloseTab === 'function' && Array.isArray(p.tabs) && p.tabs.some(t => t && t.id === tabId)) {
+          p.onCloseTab(tabId);
+          return { id };
+        }
+        if (f.child) queue.push(f.child);
+        if (f.sibling) queue.push(f.sibling);
+      }
+      throw new Error('Termius tab strip not found; nothing was closed');
+    },
+
     // First-time host-key prompt ("The authenticity of <address> can not be established").
     // Answers ONLY that prompt, and only when exactly one such prompt names `address`.
     // A changed-key warning is a different dialog with different text: never matched.
