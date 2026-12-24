@@ -1052,7 +1052,7 @@ async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
                       sudo: bool = False, repeat: int = 1, interval: int = 0,
                       keep: bool = False) -> str:
     """Run ONE command on one or SEVERAL saved hosts in a SINGLE call: it connects (or
-    reuses a tab), claims, runs and releases by itself, so no connect_host /
+    reuses a tab), claims, runs and cleans up by itself, so no connect_host /
     claim_terminal / run_command / release_terminal round trips are needed.
     Each host reports its own output and `exit=N`; a host that fails is reported and the
     others still run. Hosts are done one at a time, never in parallel, so a command can
@@ -1376,7 +1376,7 @@ async def put_file(remote_path: str, content: str | None = None, local_path: str
     (or `local_path` to read it from this machine) and it is base64'd here, typed in
     chunks and decoded there, then checked with md5 both sides. No heredoc, no nested
     quoting, no escaping the payload yourself.
-    Target: `host=` a saved Termius host (connected and released for you) or `session=`
+    Target: `host=` a saved Termius host (connected and cleaned up for you) or `session=`
     a tab you hold. `mode` chmods it afterwards (e.g. "755")."""
     if (content is None) == (local_path is None):
         raise ValueError("pass exactly one of content= or local_path=")
