@@ -48,7 +48,7 @@
 - `close_terminal(sessions)`: closes tabs agents opened and are done with. Without arguments it only
   lists them, including those left by sessions that have ended.
 - A Claude Code plugin, and a Python package so `uvx --from git+https://...` works without a clone.
-- CI on macOS: both test suites, then the built package is started and asked for its tools.
+- CI on Linux: both test suites, then the built package is started and asked for its tools.
 - A Traditional Chinese README.
 
 ## 0.4.0 - 2026-12-03
