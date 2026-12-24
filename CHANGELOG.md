@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.0 - Unreleased
+## 0.5.0 - 2026-12-25
 
 ### Changed
 - **`run_on_host`, `run_script`, `put_file` and `get_file` close the tab they opened** when they are
@@ -49,7 +49,7 @@
   lists them, including those left by sessions that have ended.
 - A Claude Code plugin, and a Python package so `uvx --from git+https://...` works without a clone.
 - CI on Linux: both test suites, then the built package is started and asked for its tools.
-- A Traditional Chinese README.
+- A shorter README, in English, Traditional Chinese and Simplified Chinese. The details moved to `docs/`.
 
 ## 0.4.0 - 2026-12-03
 
