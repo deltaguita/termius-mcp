@@ -4,8 +4,8 @@
 
 ### Changed
 - **`TERMIUS_HOSTKEY` defaults to `ask` instead of `add`.** A first-time host key is no longer
-  accepted for you: connecting reports the fingerprint and waits for you to answer in Termius. Set
-  `TERMIUS_HOSTKEY=add` for the old behaviour.
+  accepted for you: connecting reports the fingerprint and returns, and the next call uses the same
+  tab once you have answered in Termius. Set `TERMIUS_HOSTKEY=add` for the old behaviour.
 - In `ask` mode a waiting host-key prompt is named, with its fingerprint, by every tool that
   connects. It used to go unnoticed, and an empty tab could be reported as dropped packets.
 
@@ -15,7 +15,9 @@
   the proxy.
 - The lock and download directories are refused when they are a symlink, belong to another user, or
   can be written by others. Their default names in `/tmp` are predictable, so another local account
-  could create them first.
+  could create them first. If you set `TERMIUS_LOCK_DIR` or `TERMIUS_FILE_DIR` to a symlink or a
+  group-writable directory, change it: tools that use claims, including
+  `list_terminal_sessions`, now fail there.
 - `run_script` that did not finish by `timeout` returned only "tab is blocked": its cleanup hit the
   block and replaced the output. It now returns the output so far, says the script may still be
   running, and names the temp file left on the host. A failed cleanup no longer hides a result.
