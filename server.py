@@ -25,6 +25,7 @@ import base64
 import binascii
 import re
 import shlex
+import stat
 import time
 import urllib.request
 import uuid
@@ -113,8 +114,8 @@ Tabs and claims
 
 Credentials and host keys
 - Login uses Termius' saved identity, key and jump hosts. A first-time host-key prompt
-  is answered per TERMIUS_HOSTKEY (default "Add and continue"); a CHANGED key is never
-  accepted. A login password prompt is not answered: read it and ask the human.
+  is left to the human by default (TERMIUS_HOSTKEY=ask): give them the fingerprint, and
+  call again once they have answered it in Termius. A CHANGED key is never accepted. A login password prompt is not answered: read it and ask the human.
 - sudo=true is the one place a secret moves, and Termius types its own saved password
   inside its renderer: it is never read here and never returned. It is answered during
   a `sudo -v` of its own, before your command exists, and only for a line that IS this
@@ -136,6 +137,12 @@ mcp = FastMCP("termius", instructions=INSTRUCTIONS)
 
 # ---------- CDP plumbing ----------------------------------------------------
 
+# The debug port is on this machine, and what crosses it is terminal text. Both clients
+# follow HTTP_PROXY / the macOS proxy settings unless told not to, which would hand that
+# text to the proxy (or fail as "port is not open"), so neither may ever look.
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _target_ws() -> tuple[str, int]:
     """(websocket url, number of Termius main windows on the port).
 
@@ -143,7 +150,7 @@ def _target_ws() -> tuple[str, int]:
     tabs are invisible, so the caller must know there is more than one and refuse to
     type. The window is picked by sorted URL so repeated calls hit the same one."""
     try:
-        targets = json.load(urllib.request.urlopen(
+        targets = json.load(_DIRECT.open(
             f"http://127.0.0.1:{PORT}/json/list", timeout=3))
     except OSError:
         raise RuntimeError(
@@ -168,7 +175,7 @@ class Page:
 
     async def __aenter__(self):
         url, self.windows = _target_ws()
-        self.ws = await websockets.connect(url, max_size=64 * 1024 * 1024)
+        self.ws = await websockets.connect(url, max_size=64 * 1024 * 1024, proxy=None)
         if await self.eval("window.__kcId || null") != BRIDGE_ID:
             await self.eval(BRIDGE)
             await self.eval(f"window.__kcId = {json.dumps(BRIDGE_ID)}")
@@ -280,6 +287,34 @@ LOCK_WAIT = float(os.environ.get("TERMIUS_LOCK_WAIT", "5"))
 SETTLE = float(os.environ.get("TERMIUS_SETTLE", "0.3"))
 
 
+def _private_dir(path: Path, env: str) -> Path:
+    """`path`, created 0700 if missing, refused unless only this user can put files in it.
+
+    The defaults are predictable names in /tmp, so another local account can create one
+    first, as a directory of its own or as a symlink. It could then forge claims, clear a
+    blocked tab, or choose where a download lands. mkdir(exist_ok=True) accepts all of
+    that. Once the directory is ours and closed to writers, its contents are ours too."""
+    with contextlib.suppress(FileExistsError):
+        path.mkdir(mode=0o700)
+    st = path.lstat()
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        why = "is not a real directory"
+    elif st.st_uid != os.getuid():
+        why = "belongs to another user"
+    elif st.st_mode & 0o022:
+        why = "is writable by other users"
+    else:
+        return path
+    raise RuntimeError(f"{path} {why}, so it cannot be trusted. Remove it, fix its "
+                       f"permissions, or point {env} at a directory of your own.")
+
+
+def _lock_dir() -> Path:
+    """Every claim, lock and marker path is built from this, reads included: a forged
+    marker is as harmful to read as a redirected one is to write."""
+    return _private_dir(LOCK_DIR, "TERMIUS_LOCK_DIR")
+
+
 @contextlib.asynccontextmanager
 async def _tab_lock(s: dict):
     """One input call per tab at a time. Every KiroCrew session spawns its own MCP
@@ -287,9 +322,8 @@ async def _tab_lock(s: dict):
     tab id, which the kernel releases even if the process dies mid-call. Wait briefly
     (a short send_key finishing), then refuse rather than queue behind a long command.
     Humans typing in Termius are not covered -- this only serialises MCP callers."""
-    LOCK_DIR.mkdir(mode=0o700, exist_ok=True)
     safe = re.sub(r"[^A-Za-z0-9_-]", "_", s["id"])
-    fd = os.open(LOCK_DIR / f"{safe}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fd = os.open(_lock_dir() / f"{safe}.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + LOCK_WAIT
@@ -328,8 +362,7 @@ OWNER = {"pid": os.getpid(), "token": uuid.uuid4().hex,
 
 @contextlib.contextmanager
 def _claims_mutex():
-    LOCK_DIR.mkdir(mode=0o700, exist_ok=True)
-    fd = os.open(LOCK_DIR / "claims.mutex", os.O_RDWR | os.O_CREAT, 0o600)
+    fd = os.open(_lock_dir() / "claims.mutex", os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)      # held for a file read/write only
         yield
@@ -339,7 +372,7 @@ def _claims_mutex():
 
 
 def _claim_path(tab_id: str) -> Path:
-    return LOCK_DIR / (re.sub(r"[^A-Za-z0-9_-]", "_", tab_id) + ".claim")
+    return _lock_dir() / (re.sub(r"[^A-Za-z0-9_-]", "_", tab_id) + ".claim")
 
 
 def _alive(pid: int) -> bool:
@@ -384,14 +417,13 @@ def _write_claim(tab_id: str, since: float | None = None) -> None:
 
 
 def _opened_path(tab_id: str) -> Path:
-    return LOCK_DIR / (re.sub(r"[^A-Za-z0-9_-]", "_", tab_id) + ".opened")
+    return _lock_dir() / (re.sub(r"[^A-Za-z0-9_-]", "_", tab_id) + ".opened")
 
 
 def _mark_opened(tab_id: str) -> None:
     """Record that connect_host (not a human) opened this tab, so list_terminal_sessions
     can say whose it is and _reuse_tab can tell it apart from a human's tab. Outlives the
     opener (reuse still needs a token match), and is swept when the tab goes away."""
-    LOCK_DIR.mkdir(mode=0o700, exist_ok=True)
     _write_json(_opened_path(tab_id),
                 {"session": OWNER["session"], "token": OWNER["token"],
                  "pid": OWNER["pid"], "at": time.time()}, ".otmp")
@@ -413,11 +445,10 @@ def _read_opened(tab_id: str) -> dict | None:
 # process memory, because every KiroCrew session has its own MCP process and a tab is
 # reused across them.
 def _dirty_path(tab_id: str) -> Path:
-    return LOCK_DIR / (re.sub(r"[^A-Za-z0-9_-]", "_", tab_id) + ".dirty")
+    return _lock_dir() / (re.sub(r"[^A-Za-z0-9_-]", "_", tab_id) + ".dirty")
 
 
 def _mark_dirty(tab_id: str, reason: str) -> None:
-    LOCK_DIR.mkdir(mode=0o700, exist_ok=True)
     _write_json(_dirty_path(tab_id), {"reason": reason, "at": time.time()}, ".dtmp")
 
 
@@ -502,10 +533,10 @@ def _sweep_markers(sessions: list[dict], partial: bool = False) -> None:
         return
     try:
         live = {s["id"] for s in sessions}
-        stale = [f for f in LOCK_DIR.iterdir()
+        stale = [f for f in _lock_dir().iterdir()
                  if f.suffix in (".opened", ".claim", ".lock", ".dirty")
                  and TAB_STEM.match(f.stem) and f.stem not in live]
-    except OSError:
+    except (OSError, RuntimeError):         # RuntimeError: _private_dir refused it
         return
     for gone in [t for t in _LAST_ROW if t not in live]:
         _LAST_ROW.pop(gone, None)           # same reason: nothing else ever drops these
@@ -573,9 +604,10 @@ def _connect_allowed(label: str) -> bool:
 
 def _hostkey_mode() -> str:
     """TERMIUS_HOSTKEY: what connect_host does with a first-time host-key prompt.
-    add (default) = press "Add and continue" (trust on first use, key remembered so a
-    later change is NOT auto-accepted); once = press "Continue"; ask = press nothing."""
-    m = os.environ.get("TERMIUS_HOSTKEY", "add").strip().lower()
+    ask (default) = press nothing and report the fingerprint; add = press "Add and
+    continue" (trust on first use, key remembered so a later change is NOT
+    auto-accepted); once = press "Continue"."""
+    m = os.environ.get("TERMIUS_HOSTKEY", "ask").strip().lower()
     return m if m in ("add", "once", "ask") else "ask"
 
 
@@ -583,8 +615,7 @@ def _hostkey_mode() -> str:
 async def _connect_lock():
     """One connect at a time across all MCP processes: the new tab is found by diffing
     the tab list, so two simultaneous connects could each take the other's tab."""
-    LOCK_DIR.mkdir(mode=0o700, exist_ok=True)
-    fd = os.open(LOCK_DIR / "connect.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fd = os.open(_lock_dir() / "connect.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 30
@@ -739,6 +770,12 @@ async def _connect_trouble(p: Page, s: dict) -> str:
     return f"Terminal says: {shown}" if shown else _said_nothing(s)
 
 
+def _hostkey_waiting(prompt: dict) -> str:
+    return (f"a first-time host-key prompt for {prompt['address']} is waiting in Termius, "
+            f"fingerprint {prompt['fingerprint'] or '(unreadable)'}. Nothing was pressed: "
+            "ask the human to verify it and answer it there, then call again")
+
+
 def _said_nothing(s: dict) -> str:
     """An empty tab is itself the answer, not a reason to go and look. Termius writes a
     refused port, a rejected credential, a host-key prompt and a DNS failure into the
@@ -785,16 +822,21 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
             deadline = loop.time() + wait
             new: list[dict] = []
             hostkey = None          # what we pressed on a first-time host-key prompt
+            waiting = None          # ask mode: the prompt a human still has to answer
             hostkey_err = None
             mode = _hostkey_mode()
             while True:
                 await asyncio.sleep(0.5)
                 new = [s for s in await p.call("sessions")
                        if s["id"] not in before and (s["host"] or "").lower() == want]
-                if len(new) == 1 and not new[0]["connected"] and mode != "ask" \
+                if len(new) == 1 and not new[0]["connected"] \
                         and hostkey is None and hostkey_err is None:
                     try:
-                        hostkey = await p.call("answerHostKey", res["address"], mode)
+                        seen = await p.call("answerHostKey", res["address"], mode)
+                        if mode == "ask":
+                            waiting = seen      # re-read each round: they may answer it
+                        else:
+                            hostkey = seen
                     except RuntimeError as e:      # several prompts name it: leave to the human
                         hostkey_err = str(e)
                 if len(new) > 1 or (len(new) == 1 and new[0]["connected"]) \
@@ -815,7 +857,9 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
             if probe:
                 facts, facts_err = await _probe_host(p, s)
         else:
-            trouble = await _connect_trouble(p, s)
+            # The prompt is a dialog, not terminal text, so the tab itself is empty and
+            # would be misread as packets being dropped.
+            trouble = _hostkey_waiting(waiting) if waiting else await _connect_trouble(p, s)
     return {"kind": "opened", "s": s, "wait": wait, "hostkey": hostkey, "new_claim": True,
             "hostkey_err": hostkey_err, "facts": facts, "facts_err": facts_err,
             "trouble": trouble}
@@ -1017,8 +1061,8 @@ async def _target(host: str | None, session: str | None, timeout: int, keep: boo
             if r.get("new_claim"):
                 tid = r["s"]["id"]
             if not r["s"]["connected"]:
-                raise RuntimeError(f"tab {r['s']['id'][:8]} opened but never connected "
-                                   "(host-key or password prompt? read_terminal)")
+                raise RuntimeError(f"tab {r['s']['id'][:8]} opened but never connected. "
+                                   + (r.get("trouble") or "read_terminal to see why"))
             session = r["s"]["id"][:8]
         async with Page() as p:
             s = await _resolve(p, tid[:8] if tid else session, strict=True)
@@ -1166,12 +1210,14 @@ async def get_file(remote_path: str, host: str | None = None, session: str | Non
     returns the text when it is small. Refuses anything over `max_bytes`: reduce it on
     the host first (grep / tail / sort | uniq -c) rather than moving it all."""
     _one_line(remote_path, "remote_path")
+    folder = _private_dir(XFER_DIR, "TERMIUS_FILE_DIR")     # before anything is typed
     async with _target(host, session, timeout, keep) as (p, s):
         data = await _get_bytes(p, s, remote_path, max_bytes, timeout)
-    XFER_DIR.mkdir(mode=0o700, exist_ok=True)
-    local = XFER_DIR / f"{re.sub(r'[^A-Za-z0-9._-]', '_', Path(remote_path).name)}"
-    local.write_bytes(data)
-    os.chmod(local, 0o600)
+    local = folder / f"{re.sub(r'[^A-Za-z0-9._-]', '_', Path(remote_path).name)}"
+    fd = os.open(local, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        os.fchmod(fd, 0o600)                # an older copy may have been looser
+        f.write(data)
     head = (f"[{s['name']}] {remote_path} -> {local} ({len(data)} bytes, "
             f"md5 {hashlib.md5(data).hexdigest()})")
     if inline and len(data) <= 4096:
@@ -1743,5 +1789,9 @@ async def run_command(command: str, session: str | None = None, timeout: int = 3
     return _fmt_result(s["name"], out, MAX_LINES)
 
 
-if __name__ == "__main__":
+def main() -> None:
     mcp.run()
+
+
+if __name__ == "__main__":
+    main()

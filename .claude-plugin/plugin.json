@@ -1,0 +1,41 @@
+{
+  "name": "termius-mcp",
+  "version": "0.5.0",
+  "description": "Work in your open Termius tabs: exit codes, sudo, several hosts at once, file transfer",
+  "author": { "name": "deltaguita", "url": "https://github.com/deltaguita" },
+  "homepage": "https://github.com/deltaguita/termius-mcp",
+  "repository": "https://github.com/deltaguita/termius-mcp",
+  "license": "MIT",
+  "keywords": ["termius", "ssh", "mcp", "terminal", "sudo"],
+  "userConfig": {
+    "cdp_port": {
+      "type": "number",
+      "title": "Debug port",
+      "description": "The --remote-debugging-port Termius was started with",
+      "default": 9222
+    },
+    "hostkey": {
+      "type": "string",
+      "title": "First-time host keys",
+      "description": "ask: leave the prompt to you. add: accept and remember. once: accept this time",
+      "default": "ask"
+    },
+    "connect_allow": {
+      "type": "string",
+      "title": "Hosts the agent may open",
+      "description": "Comma-separated Termius host labels. Empty allows every saved host",
+      "default": ""
+    }
+  },
+  "mcpServers": {
+    "termius": {
+      "command": "uv",
+      "args": ["run", "--quiet", "--script", "${CLAUDE_PLUGIN_ROOT}/server.py"],
+      "env": {
+        "TERMIUS_CDP_PORT": "${user_config.cdp_port}",
+        "TERMIUS_HOSTKEY": "${user_config.hostkey}",
+        "TERMIUS_CONNECT_ALLOW": "${user_config.connect_allow}"
+      }
+    }
+  }
+}

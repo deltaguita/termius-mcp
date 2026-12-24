@@ -283,8 +283,9 @@
     // mode 'add' presses "Add and continue" (remembers the key, so a later change is
     // caught); 'once' presses "Continue". Returns null when no prompt names the address.
     answerHostKey(address, mode) {
-      const label = { add: 'Add and continue', once: 'Continue' }[mode];
-      if (!label) throw new Error(`unknown host-key mode ${JSON.stringify(mode)}`);
+      // 'ask' finds the prompt and reads its fingerprint, and presses nothing.
+      const label = { add: 'Add and continue', once: 'Continue', ask: null }[mode];
+      if (label === undefined) throw new Error(`unknown host-key mode ${JSON.stringify(mode)}`);
       const want = String(address || '').trim();
       if (!want) throw new Error('address is empty');
       const prompts = [];
@@ -298,14 +299,14 @@
         const t = n.textContent || '';
         const m = /authenticity of (\S+) can not be established/i.exec(t);
         if (!m || m[1] !== want) continue;
-        const btn = [...n.querySelectorAll('button')].filter(x => (x.textContent || '').trim() === label);
+        const btn = label === null ? [null] : [...n.querySelectorAll('button')].filter(x => (x.textContent || '').trim() === label);
         if (btn.length !== 1) throw new Error(`host-key prompt has ${btn.length} "${label}" buttons; nothing was pressed`);
         const fp = /SHA256:\s*([A-Za-z0-9+\/=]+?)\s*Do you want/i.exec(t);
         prompts.push({ btn: btn[0], fingerprint: fp ? 'SHA256:' + fp[1] : null });
       }
       if (prompts.length === 0) return null;
       if (prompts.length > 1) throw new Error(`${prompts.length} host-key prompts name ${want}; nothing was pressed (answer them in Termius)`);
-      prompts[0].btn.click();
+      if (label !== null) prompts[0].btn.click();
       return { address: want, fingerprint: prompts[0].fingerprint, pressed: label };
     },
 

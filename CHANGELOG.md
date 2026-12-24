@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.5.0 - Unreleased
+
+### Changed
+- **`TERMIUS_HOSTKEY` defaults to `ask` instead of `add`.** A first-time host key is no longer
+  accepted for you: connecting reports the fingerprint and waits for you to answer in Termius. Set
+  `TERMIUS_HOSTKEY=add` for the old behaviour.
+- In `ask` mode a waiting host-key prompt is named, with its fingerprint, by every tool that
+  connects. It used to go unnoticed, and an empty tab could be reported as dropped packets.
+
+### Fixed
+- Traffic to the debug port ignores proxy settings. With `HTTP_PROXY` or a system proxy set and
+  loopback not excluded, the tab list and the websocket that carries terminal text could go to
+  the proxy.
+- The lock and download directories are refused when they are a symlink, belong to another user, or
+  can be written by others. Their default names in `/tmp` are predictable, so another local account
+  could create them first.
+- `get_file` creates its local copy as 0600 rather than tightening it after writing.
+
+### Added
+- A Claude Code plugin, and a Python package so `uvx --from git+https://...` works without a clone.
+- CI on macOS: both test suites, then the built package is started and asked for its tools.
+- A Traditional Chinese README.
+
 ## 0.4.0 - 2026-12-03
 
 ### Added
