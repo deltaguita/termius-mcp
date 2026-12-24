@@ -41,8 +41,10 @@ class ConnectBridge(FakeBridge):
         return out
 
     def _answerHostKey(self, address, mode):
-        if self.prompt != address:
-            return None
+        if self.prompt != address or not self.connect_calls:
+            return None                         # Termius asks only once a tab is connecting
+        if mode == "ask":
+            return {"address": address, "fingerprint": "SHA256:abc", "pressed": None}
         self.answered.append((address, mode))
         return {"address": address, "fingerprint": "SHA256:abc", "pressed": "Add and continue"}
 
@@ -223,7 +225,8 @@ def pb(monkeypatch, lockdir):
     return b
 
 
-def test_first_time_host_key_is_accepted_and_reported(pb):
+def test_add_mode_accepts_a_first_time_host_key_and_reports_it(pb, monkeypatch):
+    monkeypatch.setenv("TERMIUS_HOSTKEY", "add")
     out = run(server.connect_host("web-1", wait=5))
     assert pb.answered == [("10.0.0.1", "add")]
     assert "SHA256:abc" in out and "accepted" in out and "NOT connected" not in out
@@ -236,16 +239,55 @@ def test_once_mode_is_passed_through(pb, monkeypatch):
     assert pb.answered == [("10.0.0.1", "once")]
 
 
-@pytest.mark.parametrize("value", ["ask", "bogus", ""])
-def test_ask_or_unknown_mode_presses_nothing(pb, monkeypatch, value):
-    monkeypatch.setenv("TERMIUS_HOSTKEY", value)
-    if value == "":
-        monkeypatch.delenv("TERMIUS_HOSTKEY")      # unset = default add
-        run(server.connect_host("web-1", wait=5))
-        assert pb.answered == [("10.0.0.1", "add")]
-        return
+@pytest.mark.parametrize("value", [None, "ask", "bogus", ""])
+def test_by_default_a_host_key_prompt_is_reported_and_nothing_is_pressed(pb, monkeypatch, value):
+    if value is not None:                          # None = unset, the default
+        monkeypatch.setenv("TERMIUS_HOSTKEY", value)
     out = run(server.connect_host("web-1", wait=1))
     assert pb.answered == [] and "NOT connected" in out
+    assert "SHA256:abc" in out and "ask the human" in out
+    assert "packets are being dropped" not in out  # the tab is empty, but not for that
+
+
+def test_run_on_host_and_get_file_name_the_waiting_prompt_too(pb, monkeypatch, tmp_path):
+    monkeypatch.setattr(server, "XFER_DIR", tmp_path / "down")
+    assert "SHA256:abc" in run(server.run_on_host("web-1", "uptime", timeout=1))
+    with pytest.raises(RuntimeError, match="SHA256:abc"):
+        run(server.get_file("/etc/hosts", host="web-1", timeout=1))
+    assert pb.answered == []
+
+
+def test_calling_again_before_the_prompt_is_answered_opens_nothing(pb):
+    """A second tab raised a second prompt for the address; the two could not be told
+    apart, and the empty tab was then reported as packets being dropped."""
+    run(server.connect_host("web-1", wait=1))
+    for again in (lambda: server.connect_host("web-1", wait=1),
+                  lambda: server.connect_host("web-1", wait=1, new_tab=True)):
+        with pytest.raises(RuntimeError, match="SHA256:abc.*No tab was opened"):
+            run(again())
+    out = run(server.run_on_host("web-1", "uptime", timeout=1))
+    assert "SHA256:abc" in out and "being dropped" not in out
+    assert pb.connect_calls == ["web-1"] and pb.answered == []
+
+
+def test_calling_again_after_the_human_answered_uses_the_same_tab(pb):
+    run(server.connect_host("web-1", wait=1))
+    pb.prompt = None                               # answered in Termius
+    out = run(server.connect_host("web-1", wait=1))
+    assert "reused existing tab" in out and pb.connect_calls == ["web-1"]
+
+
+def test_a_waiting_prompt_is_reported_at_once_not_after_the_whole_wait(pb, monkeypatch):
+    """The cross-process connect lock is held meanwhile, so waiting out a person would
+    stop every other session from connecting."""
+    slept = []
+
+    async def sleep(t):
+        slept.append(t)
+        await _fast_sleep(t)
+    monkeypatch.setattr(server.asyncio, "sleep", sleep)
+    out = run(server.connect_host("web-1", wait=120))
+    assert "SHA256:abc" in out and sum(slept) <= 1
 
 
 def test_prompt_for_another_address_is_left_alone(pb):
@@ -255,11 +297,13 @@ def test_prompt_for_another_address_is_left_alone(pb):
 
 
 def test_ambiguous_prompts_are_reported_not_answered(pb, monkeypatch):
+    monkeypatch.setenv("TERMIUS_HOSTKEY", "add")
     def boom(address, mode):
         raise RuntimeError("2 host-key prompts name 10.0.0.1; nothing was pressed")
     monkeypatch.setattr(pb, "_answerHostKey", boom)
     out = run(server.connect_host("web-1", wait=1))
-    assert "left unanswered" in out and "2 host-key prompts" in out
+    assert out.count("left unanswered") == 1 and "2 host-key prompts" in out
+    assert "being dropped" not in out
 
 
 # ---- reuse of an existing tab ------------------------------------------------

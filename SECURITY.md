@@ -10,7 +10,8 @@ This is a larger exposure than anything the agent itself can do.
 - Open it only when needed; quit and restart Termius normally afterwards.
 - Never add it to a login item, launch agent or shell alias.
 - The server binds nothing itself and only connects to `127.0.0.1:<port>`; it refuses any page
-  that is not `file:///Applications/Termius.app/` with `type=primary`.
+  that is not `file:///Applications/Termius.app/` with `type=primary`. Proxy settings are ignored
+  for that connection, so terminal text is not sent to a proxy.
 
 ## What this protects against
 
@@ -31,6 +32,7 @@ This is a larger exposure than anything the agent itself can do.
 | Typing into the wrong host | Input tools require an explicit, unambiguous tab; no fallback to the active tab |
 | Typing when part of the tab list is invisible (several windows) | Input and claims refused; reads warn that the view is partial |
 | Multi-line paste executing several commands | `send_text` and `run_command` reject newlines |
+| Another local account planting the lock or download directory in `/tmp` first | Both are refused if they are a symlink, belong to someone else, or others can write to them |
 | Stale claim blocking a tab forever | Claim dies with its process, or after 15 idle minutes |
 | A crashed agent leaving a lock | Locks are `flock`s, released by the kernel when the process dies |
 | Unattended execution | Execute and input tools are not read-only; clients should require approval for them |
@@ -62,11 +64,11 @@ This is a larger exposure than anything the agent itself can do.
 - **`connect_host` can open a session to any saved host.** It is the one tool that creates access
   rather than using an open tab. Only saved hosts are accepted (no free-form address), Termius'
   own identity is used, and a password prompt is never answered. A first-time host-key prompt
-  ("authenticity ... can not be established") is answered per `TERMIUS_HOSTKEY` (default `add` =
-  "Add and continue", trust on first use) and the fingerprint is returned in the tool output. A
+  ("authenticity ... can not be established") is left to you by default, and its fingerprint is
+  returned in the tool output. `TERMIUS_HOSTKEY=add` presses "Add and continue" (trust on first
+  use) and `once` presses "Continue", in both cases before anyone has checked the fingerprint. A
   changed-key warning is a different dialog and is never answered. The prompt is matched by the
-  host's address; two prompts naming the same address are left to you. Set `TERMIUS_HOSTKEY=ask`
-  to answer nothing. Keep the tool on manual approval, and set `TERMIUS_CONNECT_ALLOW` to the labels an agent may open. The new tab
+  host's address; two prompts naming the same address are left to you. Keep the tool on manual approval, and set `TERMIUS_CONNECT_ALLOW` to the labels an agent may open. The new tab
   is found by diffing the tab list under a cross-process lock; if zero or several tabs match the
   host label it claims nothing.
 - **`sudo=true` means root.** Which commands may run as root is not restricted here: that is the
@@ -84,7 +86,7 @@ This is a larger exposure than anything the agent itself can do.
   account may write, `put_file` may overwrite, and `run_script(sudo=true)` runs as root. Files are
   created under `umask 077` and a `mode` you ask for is applied after, so nothing is briefly
   world-readable; `run_script`'s temp file and the base64 staging file are removed even when the
-  upload fails. `get_file` writes into `TERMIUS_FILE_DIR` (directory 0700, files 0600) on this
+  upload fails. `get_file` writes into `TERMIUS_FILE_DIR` (created 0700, files 0600) on this
   machine, where it stays until you delete it, under the remote file's own basename -- two hosts
   with a file of the same name overwrite each other there.
 - **Termius internals.** `bridge.js` depends on Termius' React and xterm structure; an update can

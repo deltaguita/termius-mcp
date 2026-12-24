@@ -289,6 +289,15 @@ test('answerHostKey "once" presses Continue, an unknown mode presses nothing', (
   assert.deepEqual(p.pressed, ['Continue']);
 });
 
+test('answerHostKey "ask" returns the fingerprint and presses nothing', () => {
+  const p = prompt('10.0.0.1');
+  const kc = load({ buttons: p.buttons });
+  const r = plain(kc.answerHostKey('10.0.0.1', 'ask'));
+  assert.deepEqual(p.pressed, []);
+  assert.equal(r.pressed, null);
+  assert.equal(r.fingerprint, 'SHA256:YYDEmmEzEunsZXdgoxhAOVGGwCqfIEaLNmr1zsIhu+A');
+});
+
 test('answerHostKey ignores a prompt for another address and returns null', () => {
   const p = prompt('10.0.0.9');
   const kc = load({ buttons: p.buttons });

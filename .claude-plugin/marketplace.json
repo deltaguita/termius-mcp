@@ -1,0 +1,12 @@
+{
+  "name": "termius-mcp",
+  "description": "Work in your open Termius tabs from Claude Code",
+  "owner": { "name": "deltaguita", "url": "https://github.com/deltaguita" },
+  "plugins": [
+    {
+      "name": "termius-mcp",
+      "source": "./",
+      "description": "Work in your open Termius tabs: exit codes, sudo, several hosts at once, file transfer"
+    }
+  ]
+}

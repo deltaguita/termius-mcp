@@ -83,6 +83,51 @@ def test_lock_dir_is_created_private(tmp_path, monkeypatch):
     assert oct(fresh.stat().st_mode & 0o777) == "0o700"
 
 
+def _hostile(tmp_path, kind):
+    d = tmp_path / "planted"
+    if kind == "symlink":
+        (tmp_path / "elsewhere").mkdir(mode=0o700)
+        d.symlink_to(tmp_path / "elsewhere")
+    elif kind == "file":
+        d.write_text("")
+    else:
+        d.mkdir()
+        d.chmod(0o777)
+    return d
+
+
+@pytest.mark.parametrize("kind", ["symlink", "file", "writable"])
+def test_a_lock_dir_others_control_is_refused_for_reads_and_writes(tmp_path, monkeypatch, kind):
+    monkeypatch.setattr(server, "LOCK_DIR", _hostile(tmp_path, kind))
+
+    async def lock():
+        async with server._tab_lock(S):
+            pytest.fail("must not lock in an untrusted directory")
+    for use in (lambda: run(lock()), lambda: server._write_claim(TAB),
+                lambda: server._read_claim(TAB), lambda: server._dirty_reason(TAB),
+                lambda: server._mark_opened(TAB)):
+        with pytest.raises(RuntimeError, match="cannot be trusted.*TERMIUS_LOCK_DIR"):
+            use()
+    if kind == "symlink":
+        assert list((tmp_path / "elsewhere").iterdir()) == []
+
+
+def test_a_lock_dir_owned_by_someone_else_is_refused(lockdir, monkeypatch):
+    me = os.getuid()
+    monkeypatch.setattr(server.os, "getuid", lambda: me + 1)
+    with pytest.raises(RuntimeError, match="belongs to another user"):
+        server._read_claim(TAB)
+
+
+def test_an_untrusted_download_dir_is_refused_before_anything_is_typed(
+        bridge, term, tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "XFER_DIR", _hostile(tmp_path, "symlink"))
+    server._write_claim(term.id)
+    with pytest.raises(RuntimeError, match="TERMIUS_FILE_DIR"):
+        run(server.get_file("/etc/hosts", session=term.id))
+    assert term.sent == []
+
+
 # ---- per-tab call lock ----------------------------------------------------
 
 def test_second_input_call_on_same_tab_is_refused_not_queued(lockdir):

@@ -28,7 +28,7 @@ def target(n, kind="primary", origin=server.TERMIUS_ORIGIN):
 
 
 def serve(monkeypatch, targets):
-    monkeypatch.setattr(server.urllib.request, "urlopen", lambda *a, **k: FakeResponse(targets))
+    monkeypatch.setattr(server._DIRECT, "open", lambda *a, **k: FakeResponse(targets))
 
 
 def test_single_main_window(monkeypatch):
@@ -57,7 +57,7 @@ def test_foreign_page_on_the_port_is_ignored(monkeypatch):
 def test_closed_port_gives_actionable_error(monkeypatch):
     def boom(*a, **k):
         raise OSError("refused")
-    monkeypatch.setattr(server.urllib.request, "urlopen", boom)
+    monkeypatch.setattr(server._DIRECT, "open", boom)
     with pytest.raises(RuntimeError, match="remote-debugging-port"):
         server._target_ws()
 

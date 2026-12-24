@@ -1,21 +1,38 @@
 # termius-mcp
 
-An MCP server that lets an AI agent work in the terminal tabs you **already have open** in
-[Termius](https://termius.com), with guard rails for letting several agents share one Termius.
+[繁體中文](README.zh-TW.md) · [Install](#setup) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
-- The agent never sees passwords or private keys: you log in through Termius as usual, the agent
-  types into the tab. With `sudo=true` Termius types its own saved password for the host inside its
-  renderer, so even then the password never reaches this server.
-- Connections are only ever made to hosts already saved in Termius, never to an address the agent
-  chose.
-- Text is read from the xterm.js buffer (no screenshots, no OCR).
-- Every command the agent runs is visible in your terminal and in the agent conversation.
+**Let your AI agent work on your servers through the Termius you already use.** No new SSH
+client and no credentials to hand over: the agent types into your Termius tabs, and you watch
+it happen.
+
+Ask for things like:
+
+> Check disk usage on web-1, web-2 and db-1, and tell me which one is worst.
+>
+> Restart nginx on web-1 with sudo, then confirm it came back up.
+>
+> Run this script on staging and show me the exit code.
+
+What the agent gets:
+
+- **Real exit codes.** Every finished command returns its output and `exit=N`, not a guess
+  from what the screen looks like.
+- **Several hosts in one call.** One command across up to 20 saved hosts, with a result for each.
+- **sudo without sharing the password.** Termius types its own saved password; the agent and
+  this server never see it.
+- **Scripts and files.** Run a multi-line script, or copy a file either way with an md5 check.
+- **Several agents, one Termius.** A tab takes input only from the agent that claimed it.
+
+Only hosts saved in Termius can be opened, never an address the agent chose. Text comes from the
+terminal buffer, so there are no screenshots and no OCR.
 
 > **Read [SECURITY.md](SECURITY.md) before using this.** It requires Termius to run with a
 > debug port open, which exposes your decrypted vault to every process on the machine while it is open.
 
-Verified against Termius 10.1.3 (Electron 43.5.1) on macOS. It relies on Termius internals that
-are not a public API, so a Termius update can break it.
+macOS only. Verified against Termius 10.1.3 (Electron 43.5.1); other versions are not blocked.
+It relies on Termius internals that are not a public API, so a Termius update can break it.
+This is not an official Termius project.
 
 ## What kind of MCP is this?
 
@@ -206,8 +223,34 @@ host, identity, SSH key, hardware key and known-host records do not appear in an
 
    Close it by quitting and starting Termius normally.
 
-2. Register the server in your MCP client (requires [uv](https://docs.astral.sh/uv/); dependencies
-   are pinned in the script header and installed on first run):
+2. Add the server to your client. Every option needs [uv](https://docs.astral.sh/uv/), which
+   installs the pinned dependencies on first run.
+
+   **Claude Code, as a plugin.** Type this inside Claude Code; it asks for the debug port, what to
+   do with new host keys, and which hosts the agent may open:
+
+   ```
+   /plugin install termius-mcp --marketplace deltaguita/termius-mcp
+   ```
+
+   **Claude Code, without the plugin:**
+
+   ```bash
+   claude mcp add termius -s user -- uvx --from git+https://github.com/deltaguita/termius-mcp termius-mcp
+   ```
+
+   **Codex**, in `~/.codex/config.toml`:
+
+   ```toml
+   [mcp_servers.termius]
+   command = "uvx"
+   args = ["--from", "git+https://github.com/deltaguita/termius-mcp", "termius-mcp"]
+   ```
+
+   Keep the `git+https://` address: this project is not published on PyPI, so a bare
+   `uvx termius-mcp` would not run this code.
+
+   **Any other client**, from a clone of this repository:
 
    ```json
    {
@@ -232,12 +275,12 @@ host, identity, SSH key, hardware key and known-host records do not appear in an
 | Variable | Default | Meaning |
 |---|---|---|
 | `TERMIUS_CDP_PORT` | `9222` | Debug port |
-| `TERMIUS_LOCK_DIR` | `/tmp/termius-mcp-locks-<uid>` | Claim and lock files; keep it identical for all agent sessions |
-| `TERMIUS_FILE_DIR` | `/tmp/termius-mcp-files-<uid>` | Where `get_file` writes downloads (directory 0700, files 0600) |
+| `TERMIUS_LOCK_DIR` | `/tmp/termius-mcp-locks-<uid>` | Claim and lock files; keep it identical for all agent sessions. Refused if it is a symlink, belongs to another user, or others can write to it |
+| `TERMIUS_FILE_DIR` | `/tmp/termius-mcp-files-<uid>` | Where `get_file` writes downloads (created 0700, files 0600). Same ownership check as the lock directory |
 | `TERMIUS_LOCK_WAIT` | `5` | Seconds to wait for the per-tab call lock |
 | `TERMIUS_SETTLE` | `0.3` | Seconds the screen must stay unchanged before `run_command` types |
 | `TERMIUS_CLAIM_IDLE` | `900` | Seconds without an input call before a claim expires |
-| `TERMIUS_HOSTKEY` | `add` | `connect_host` and a first-time host-key prompt: `add` presses "Add and continue", `once` presses "Continue", `ask` presses nothing. A changed key is never accepted |
+| `TERMIUS_HOSTKEY` | `ask` | A first-time host-key prompt while connecting: `ask` presses nothing and reports the fingerprint for you to verify, `add` presses "Add and continue", `once` presses "Continue". A changed key is never accepted |
 | `TERMIUS_CONNECT_ALLOW` | unset | Comma-separated host labels `connect_host` may open; unset allows every saved host |
 
 ## Tests
@@ -247,7 +290,7 @@ host, identity, SSH key, hardware key and known-host records do not appear in an
 uv run --with pytest --with mcp==1.27.0 --with websockets==17.2 python -m pytest tests -q
 
 # JavaScript: bridge.js against a fake React/xterm tree
-node --test tests/
+node --test tests/bridge.test.js
 
 # Manual, against a real Termius; types echo commands into a LOCAL tab only
 uv run --script tests/smoke_live.py "Local Terminal"
@@ -262,8 +305,11 @@ uv run --script tests/smoke_live.py "Local Terminal"
 | `tests/test_run_on_host.py` | One call covering several hosts in order and never in parallel, one host failing without stopping the rest, a blocked tab failing only its own host, tabs reused on a second round, `repeat`/`interval` rounds and their single sleep, `keep` leaving claims in place, a claim the caller already held not released, a host that refused sudo skipped for the remaining rounds |
 | `tests/test_files.py` | `put_file` / `get_file` / `run_script` against a tab whose commands really run through `/bin/sh`, exit-code suffix included: a payload with quotes, `$VAR`, backticks, CJK and emoji returned byte for byte, md5 compared on both sides with a `command -v md5sum` branch, a same-length corruption and a truncated download refused, a growing log still checksumming, destination and staging file created 0600 and an explicit `mode` still applied, nothing left in `/tmp` when an upload fails, a step with no exit code treated as a failure, newlines refused in every parameter |
 | `tests/test_hygiene.py` | Markers written 0600 by an atomic write, markers of vanished tabs swept, a `.lock` someone still holds never deleted, a live session's claim never collected and a dead owner's still collected, nothing swept at all while a second Termius window hides part of the tab list, `claims.mutex` and `connect.lock` untouched |
+| `tests/test_loopback.py` | With a proxy configured for everything, neither the tab list nor the websocket reaches it |
+| `tests/test_packaging.py` | The script header, the package and the plugin agree on versions and dependencies |
 | `tests/test_multi_window.py` | Window counting and selection, input/claims refused with several windows, partial-view warning on reads |
 | `tests/bridge.test.js` | No secrets in `hosts`/`keychain`/`sessions`; pool lookup for unmounted tabs; no cross-tab delivery; wide-character row joining; cursor-position text for prompt detection; `connectHost` resolves a unique saved host, never opens a new window, never returns host data; `typeHostPassword` types the vault password into the tab and returns neither the password nor its length, reports a host that has none, and never takes the password or the identity of a different saved host that shares a label and address |
+| `tests/smoke_package.py` | The built package starts and lists its tools (run by CI) |
 | `tests/smoke_live.py` | End-to-end on a real local tab (12 checks, including a running progress line) |
 
 Known limits that tests cannot remove (a REPL parked at `> ` looks like a prompt) are listed in
