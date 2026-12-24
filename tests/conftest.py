@@ -220,7 +220,7 @@ class FakeBridge:
     def _closeTab(self, tid):
         self.closed = getattr(self, "closed", []) + [tid]
         if not getattr(self, "close_ignored", False):
-            del self.terms[tid]
+            self.gone = {**getattr(self, "gone", {}), tid: self.terms.pop(tid)}
         return {"id": tid}
 
     def _typeHostPassword(self, tid):
@@ -241,6 +241,7 @@ def lockdir(tmp_path, monkeypatch):
     d.mkdir(mode=0o700)
     monkeypatch.setattr(server, "LOCK_DIR", d)
     monkeypatch.setattr(server, "LOCK_WAIT", 0.3)
+    monkeypatch.setattr(server, "XFER_DIR", tmp_path / "files")     # never the real one
     return d
 
 

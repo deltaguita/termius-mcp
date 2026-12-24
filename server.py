@@ -97,9 +97,12 @@ Drives an already-open Termius app over its debug port. Termius holds the creden
 this server never reads or returns one.
 
 Reaching a host
-- run_on_host is the one-call path: it connects (or reuses a tab), claims, runs and
-  releases, for one host or several. Prefer it over connect_host + claim_terminal +
-  run_command + release_terminal.
+- Files: put_file / get_file go through the terminal and suit small ones (configs, scripts).
+  For anything bigger use sftp_put / sftp_get, which use Termius' SFTP screen.
+- run_on_host is the one-call path: it connects (or reuses a tab), claims, runs, and
+  closes the tab it opened, for one host or several. Prefer it over connect_host +
+  claim_terminal + run_command + release_terminal. For several calls in a row on one
+  host, connect_host first (or keep=true) and close_terminal at the end.
 - connect_host ALREADY CLAIMS the tab it gives you. claim_terminal is only for adopting
   a tab a human or another session opened.
 - Only saved hosts, by their exact label; no free-form address, and no second window
@@ -197,6 +200,9 @@ class Page:
             msg = json.loads(await self.ws.recv())
             if msg.get("id") != self.n:
                 continue
+            if "error" in msg:              # e.g. a promise that can never settle
+                raise RuntimeError("Termius did not answer: "
+                                   + str((msg["error"] or {}).get("message", "unknown error")))
             res = msg.get("result", {})
             if "exceptionDetails" in res:
                 d = res["exceptionDetails"]
@@ -589,19 +595,25 @@ def _sweep_markers(sessions: list[dict], partial: bool = False) -> None:
 @mcp.tool(annotations=READ)
 async def list_hosts(query: str | None = None) -> str:
     """List saved Termius hosts: label, address, port, group, username, auth type.
-    Passwords and keys are never included. `query` filters by label/address/group."""
+    Passwords and keys are never included. `query` filters by label, address, group, tag
+    or OS. OS, kernel and shell are what the last connection found."""
     async with Page() as p:
         hosts = await p.call("hosts")
+    known = _all_facts()
     if query:
         q = query.lower()
-        hosts = [h for h in hosts if any(q in str(h.get(k) or "").lower()
-                                         for k in ("label", "address", "group"))]
+        hosts = [h for h in hosts
+                 if any(q in str(v or "").lower() for v in (
+                     h["label"], h["address"], h["group"], h.get("os"), *h.get("tags", []),
+                     _facts_text(_known_facts(h["label"], h["address"], known))))]
     rows = [f"{h['label']}\t{h['username'] or '-'}@{h['address']}:{h['port'] or 22}"
             f"\tgroup={h['group'] or '-'}\tauth={h['auth']}"
             + (f"\tjump={h['jump_hosts']}" if h["jump_hosts"] else "")
-            # Termius' own saved OS, when the host has one: free, and worth having
-            # before choosing commands. connect_host probes the live host for the rest.
-            + (f"\tos={h['os']}" if h.get("os") else "")
+            + (f"\ttags={','.join(h['tags'])}" if h.get("tags") else "")
+            # Worth having before choosing commands: what a probe found, or else the OS
+            # Termius itself has recorded.
+            + ("\t" + (_facts_text(_known_facts(h["label"], h["address"], known))
+                       or f"os={h['os'] or '?'}")).replace("\tos=?", "")
             for h in hosts]
     return "\n".join(rows) or "(no hosts)"
 
@@ -628,20 +640,21 @@ def _hostkey_mode() -> str:
 
 
 @contextlib.asynccontextmanager
-async def _connect_lock():
+async def _connect_lock(name: str = "connect.lock", what: str = "connect_host call",
+                        wait: float = 30):
     """One connect at a time across all MCP processes: the new tab is found by diffing
     the tab list, so two simultaneous connects could each take the other's tab."""
-    fd = os.open(_lock_dir() / "connect.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fd = os.open(_lock_dir() / name, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + 30
+        deadline = loop.time() + wait
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
                 if loop.time() >= deadline:
-                    raise RuntimeError("another connect_host call is in progress; "
+                    raise RuntimeError(f"another {what} is in progress; "
                                        "nothing was opened. Retry shortly.") from None
                 await asyncio.sleep(0.2)
         try:
@@ -726,6 +739,56 @@ def _parse_probe(lines: list[str]) -> dict | None:
     return None
 
 
+FACTS_FILE = "host-facts.json"
+
+
+def _all_facts() -> dict:
+    """What earlier probes learned, by lower-cased host label. A cache: anything wrong
+    with it reads as "nothing known"."""
+    try:
+        data = json.loads((_lock_dir() / FACTS_FILE).read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, RuntimeError):
+        return {}
+
+
+def _known_facts(label: str | None, address: str | None, known: dict | None = None) -> dict | None:
+    """The cached record, or None when this host was never probed AT THIS ADDRESS: a label
+    pointed at another machine must not keep the old one's OS."""
+    rec = (_all_facts() if known is None else known).get((label or "").lower())
+    return rec if isinstance(rec, dict) and rec.get("address") == address else None
+
+
+def _remember_facts(label: str, address: str | None, facts: dict | None) -> None:
+    """A failed probe is remembered too (facts = {}), or every call would repeat it."""
+    with contextlib.suppress(OSError, RuntimeError):
+        with _claims_mutex():
+            data = _all_facts()
+            data[label.lower()] = {"address": address, "at": time.time(), "facts": facts or {}}
+            _write_json(_lock_dir() / FACTS_FILE, data, ".ftmp")
+
+
+def _facts_text(rec: dict | None) -> str:
+    facts = (rec or {}).get("facts") or {}
+    return "; ".join(f"{k}={facts[k]}" for k in ("os", "kernel", "shell") if k in facts)
+
+
+def _userland_hint(s: dict, rc: int | None) -> str:
+    """The OS, when a command failed in a way that is often a missing option or tool
+    (usage errors are 2, not found is 127). Exit 1 is usually just an answer."""
+    known = _facts_text(_known_facts(s.get("host"), s.get("address"))) if (rc or 0) > 1 else ""
+    return f" ({known})" if known else ""
+
+
+async def _await_prompt(p: Page, tid: str) -> None:
+    """Give a fresh shell time to print its MOTD: the prompt check of the first command
+    would refuse a tab that is still doing so. Not finding one is that check's to report."""
+    for _ in range(PROBE_PROMPT_TRIES):
+        if _at_prompt(await p.call("read", tid)):
+            return
+        await asyncio.sleep(0.4)
+
+
 async def _probe_host(p: Page, s: dict) -> tuple[dict | None, str | None]:
     """(facts, error) for the tab that just connected. NEVER raises: a connect that
     worked must not be reported as failed because the probe was not, and the caller
@@ -734,10 +797,7 @@ async def _probe_host(p: Page, s: dict) -> tuple[dict | None, str | None]:
         reason = _dirty_reason(s["id"])
         if reason:
             return None, f"tab is blocked: {reason}"
-        for _ in range(PROBE_PROMPT_TRIES):
-            if _at_prompt(await p.call("read", s["id"])):
-                break
-            await asyncio.sleep(0.4)
+        await _await_prompt(p, s["id"])
         async with _tab_lock(s):
             status, last, _ = await _run_locked(p, s, PROBE_CMD, PROBE_TIMEOUT)
     except Exception as e:                      # reported in the return value, see above
@@ -806,10 +866,11 @@ def _said_nothing(s: dict) -> str:
 
 
 async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
-                       new_tab: bool = False, probe: bool = True) -> dict:
+                       new_tab: bool = False, probe: bool | None = True) -> dict:
     """Get a CLAIMED tab for a saved host and return the parts (never a message):
     {kind: dry-reuse|dry-open|reused|opened, s, label, hostkey, facts, ...}.
-    connect_host turns this into text; run_on_host uses the tab directly."""
+    connect_host turns this into text; run_on_host uses the tab directly.
+    probe=None probes only a host nothing is known about yet."""
     if not _connect_allowed(host):
         raise RuntimeError(f"host {host!r} is not in TERMIUS_CONNECT_ALLOW; nothing was opened.")
     wait = max(1, min(int(wait), CONNECT_WAIT_MAX))
@@ -878,8 +939,12 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
         # claim: only a tab that reached a shell can answer.
         facts, facts_err, trouble = None, None, None
         if s["connected"]:
-            if probe:
+            if probe or (probe is None and not _known_facts(res["label"], res["address"])):
                 facts, facts_err = await _probe_host(p, s)
+                _remember_facts(res["label"], res["address"], facts)
+            else:
+                with contextlib.suppress(RuntimeError):     # the tab is open and claimed
+                    await _await_prompt(p, s["id"])
         else:
             # The prompt is a dialog, not terminal text, so the tab itself is empty and
             # would be misread as packets being dropped.
@@ -938,15 +1003,35 @@ async def connect_host(host: str, dry_run: bool = False, wait: int = 30,
 HOSTS_MAX = 20
 
 
+async def _finish_tab(tid: str, close: bool) -> bool:
+    """Done with a tab a call claimed for itself: close it if that call also opened it,
+    otherwise only give the claim back. True = closed. Never raises. A tab that is
+    blocked, busy or in a split view stays open, for whoever looks into it."""
+    try:
+        if close:
+            async with Page() as p:
+                await _close_one(p, tid)
+            return True
+    except Exception:
+        pass
+    finally:                                    # also when cancelled half way
+        with _claims_mutex():
+            if _mine(_read_claim(tid)):
+                _claim_path(tid).unlink(missing_ok=True)
+    return False
+
+
 async def _run_one_host(name: str, command: str, timeout: int, sudo: bool,
                         claimed: dict) -> tuple[dict, dict]:
-    r = await _connect_tab(name, probe=False, wait=min(CONNECT_WAIT_MAX, max(10, timeout)))
+    r = await _connect_tab(name, probe=None, wait=min(CONNECT_WAIT_MAX, max(10, timeout)))
     s = r["s"]
     # Only a claim THIS call created may be released at the end. Releasing one the caller
     # already held (connect_host, then run_on_host on the same host) would take the tab
     # out from under its own session's next command, and hand another session the gap.
+    # The value says whether this call opened the tab, and so may close it. One that never
+    # connected stays open: a host-key prompt in it may be waiting for the human.
     if r.get("new_claim"):
-        claimed[s["id"]] = s["name"]
+        claimed[s["id"]] = r["kind"] == "opened" and s["connected"]
     if not s["connected"]:
         raise RuntimeError(f"tab {s['id'][:8]} opened but never connected. "
                            + (r.get("trouble") or "read_terminal to see why")
@@ -975,7 +1060,11 @@ async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
     side (grep / awk / sort | uniq -c) rather than returning everything.
     `repeat` / `interval`: take N samples of the same command, round 1 across every host,
     then wait `interval` seconds and do round 2.
-    `sudo=true` as in run_command. `keep=true` leaves the tabs claimed for follow-up."""
+    `sudo=true` as in run_command. Tabs it opened are closed at the end; `keep=true` leaves
+    them open and claimed, which is faster for several calls in a row.
+    `timeout` is per host. With more than one result, each is also written uncapped to
+    run-*.txt in TERMIUS_FILE_DIR as soon as that host is done, so an interrupted call
+    does not lose the finished hosts."""
     names = [hosts] if isinstance(hosts, str) else list(hosts)
     names = [n for n in (str(x).strip() for x in names) if n]
     if not names:
@@ -989,7 +1078,14 @@ async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
     interval = max(0, min(int(interval), 300))
     cap = max(20, MAX_LINES // (len(names) * repeat))
 
-    blocks, ok, failed, unfinished, claimed = [], 0, 0, 0, {}
+    blocks, ok, failed, unfinished, claimed, done = [], 0, 0, 0, {}, []
+    report = _new_report(names, command) if len(names) * repeat > 1 else None
+
+    def add(block: str, full: str | None = None) -> None:
+        blocks.append(block)
+        if report:
+            with contextlib.suppress(OSError), open(report, "a") as f:
+                f.write((full or block) + "\n")
     # A host that refused sudo is not asked again in a later round or a repeated name:
     # the password is already known to be wrong, and three tries lock the account.
     sudo_dead: dict[str, str] = {}
@@ -1005,40 +1101,42 @@ async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
                 key = name.strip().lower()
                 if key in sudo_dead:
                     failed += 1
-                    blocks.append(f"=== {tag} SKIPPED: {sudo_dead[key]}")
+                    add(f"=== {tag} SKIPPED: {sudo_dead[key]}")
                     continue
                 try:
                     out, s = await _run_one_host(name, command, timeout, sudo, claimed)
                 except SudoRefused as e:
                     failed += 1
-                    blocks.append(f"=== {tag} FAILED: {e}")
+                    add(f"=== {tag} FAILED: {e}")
                     sudo_dead[key] = (f"sudo was refused on this host in round {rnd}; the "
                                       "password was not typed again")
                     continue
                 except Exception as e:          # one host must not take the others down
                     failed += 1
-                    blocks.append(f"=== {tag} FAILED: {e}")
+                    add(f"=== {tag} FAILED: {e}")
                     continue
                 if out["status"] == "done":
                     ok += 1
                 else:
                     unfinished += 1
-                blocks.append(f"=== {tag} [{s['id'][:8]}]" + _rc_bit(out) + "\n"
-                              + (_cap(out["body"], cap) if out["body"] else "(no output)"))
+                line = f"=== {tag} [{s['id'][:8]}]" + _rc_bit(out) + _userland_hint(s, out["rc"])
+                add(line + "\n" + (_cap(out["body"], cap) if out["body"] else "(no output)"),
+                    line + "\n" + ("\n".join(out["body"]) or "(no output)"))
     finally:
         if not keep:
-            for tid in claimed:
-                with _claims_mutex():
-                    if _mine(_read_claim(tid)):
-                        _claim_path(tid).unlink(missing_ok=True)
+            done = await asyncio.gather(*(_finish_tab(t, c) for t, c in claimed.items()))
     head = f"{len(names)} host(s), {ok} ok, {failed} failed"
     if unfinished:
         head += f", {unfinished} did not finish"
     if repeat > 1:
         head += f", {repeat} rounds {interval}s apart"
     if claimed:
-        head += ("; tabs left claimed" if keep
-                 else "; tabs released (they stay open for reuse)")
+        n = sum(done)
+        head += ("; tabs left open and claimed" if keep
+                 else "; tabs closed" if n == len(claimed)
+                 else f"; {n} tab(s) closed, {len(claimed) - n} left open")
+    if report:
+        head += f"; full output in {report}"
     return head + "\n" + "\n".join(blocks)
 
 
@@ -1067,6 +1165,28 @@ MD5_STDIN = ("if command -v md5sum >/dev/null 2>&1; then md5sum | cut -d' ' -f1;
 B64_READ = "printf '{start}\\n'; {read}; printf '{end}\\n'"
 
 
+REPORT_NAME = re.compile(r"run-\d{8}-\d{6}-[0-9a-f]{4}\.txt")
+REPORT_DAYS = 7
+
+
+def _new_report(names: list[str], command: str) -> Path | None:
+    """An empty 0600 results file for one run_on_host call, dropping this server's own old
+    ones. None when there is nowhere safe to write: the command matters more."""
+    try:
+        folder = _private_dir(XFER_DIR, "TERMIUS_FILE_DIR")
+        for f in folder.iterdir():
+            if REPORT_NAME.fullmatch(f.name) \
+                    and time.time() - f.lstat().st_mtime > REPORT_DAYS * 86400:
+                f.unlink(missing_ok=True)
+        path = folder / f"run-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}.txt"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(f"$ {command}\n# {', '.join(names)}\n")
+        return path
+    except (OSError, RuntimeError):
+        return None
+
+
 def _one_line(value: str | None, what: str) -> str | None:
     """A newline in any of these ends the command line early, so the rest of it -- the
     exit-code marker included -- becomes a second command. run_command refuses newlines
@@ -1078,16 +1198,16 @@ def _one_line(value: str | None, what: str) -> str | None:
 
 @contextlib.asynccontextmanager
 async def _target(host: str | None, session: str | None, timeout: int, keep: bool = False):
-    """Yield (page, tab) for EITHER a saved host (connect or reuse, claim, release when
-    done) OR a tab already claimed by this session. The tab lock is held throughout, so
+    """Yield (page, tab) for EITHER a saved host (connect or reuse, claim, and when done
+    close what this opened or release what it reused) OR a tab already claimed by this session. The tab lock is held throughout, so
     a multi-step transfer cannot be interleaved with another caller's command."""
     if (host is None) == (session is None):
         raise ValueError("pass exactly one of host= (a saved Termius host, connected for "
                          "you) or session= (a tab this session already claimed)")
-    tid = None
+    tid, opened = None, False
     try:
         if host is not None:
-            r = await _connect_tab(host, probe=False,
+            r = await _connect_tab(host, probe=None,
                                    wait=min(CONNECT_WAIT_MAX, max(10, timeout)))
             # Same rule as run_on_host: release only a claim this call created. Set
             # before the connected check, so a tab that never comes up does not leave
@@ -1097,7 +1217,7 @@ async def _target(host: str | None, session: str | None, timeout: int, keep: boo
             if not r["s"]["connected"]:
                 raise RuntimeError(f"tab {r['s']['id'][:8]} opened but never connected. "
                                    + (r.get("trouble") or "read_terminal to see why"))
-            session = r["s"]["id"][:8]
+            session, opened = r["s"]["id"][:8], r["kind"] == "opened"
         async with Page() as p:
             s = await _resolve(p, tid[:8] if tid else session, strict=True)
             async with _tab_lock(s):
@@ -1106,9 +1226,7 @@ async def _target(host: str | None, session: str | None, timeout: int, keep: boo
                 _touch_claim(s)
     finally:
         if tid and not keep:
-            with _claims_mutex():
-                if _mine(_read_claim(tid)):
-                    _claim_path(tid).unlink(missing_ok=True)
+            await _finish_tab(tid, opened)
 
 
 async def _step(p: Page, s: dict, command: str, timeout: int, what: str) -> dict:
@@ -1302,6 +1420,174 @@ async def get_file(remote_path: str, host: str | None = None, session: str | Non
     return head
 
 
+SFTP_CONNECT_WAIT = 45
+SFTP_POLL = 0.3
+SFTP_IDLE_MS = 30_000
+
+
+def _sftp_path(remote_path: str) -> str:
+    """SFTP has no shell to expand `~`; a relative path already starts at home."""
+    _one_line(remote_path, "remote_path")
+    path = remote_path[2:] if remote_path.startswith("~/") else remote_path
+    if not path or path.startswith("~") or path.endswith("/") \
+            or path.rsplit("/", 1)[-1] in (".", ".."):
+        raise ValueError(f"remote_path must be the full path of a file, not {remote_path!r}")
+    return path
+
+
+async def _sftp_pane(p: Page, res: dict) -> tuple[dict, bool]:
+    """(pane, opened by us) with a live connection to the resolved host. Uses the pane the
+    human already has on that host, else an empty one; never takes one that is in use."""
+    def here(panes):
+        return [x for x in panes if x["host"] == res["label"] and x["address"] == res["address"]]
+    panes = await p.call("sftpPanes")
+    live = [x for x in here(panes) if x["connected"]]
+    if live:
+        return live[0], False
+    if here(panes):
+        raise RuntimeError(f"Termius' SFTP screen has a pane on {res['label']} that is not "
+                           "connected (dropped, or waiting for an answer). Ask the human to "
+                           "reconnect or close it there, then call again")
+    if panes and all(x["host"] for x in panes):
+        raise RuntimeError("both panes of Termius' SFTP screen are in use ("
+                           + ", ".join(x["host"] for x in panes)
+                           + "). Ask the human to close one, then call again")
+    mode = _hostkey_mode()
+    if mode == "ask":
+        pending = await p.call("answerHostKey", res["address"], mode)
+        if pending:
+            raise RuntimeError(_hostkey_waiting(pending) + ". Nothing was opened.")
+    await p.call("sftpOpen", res["label"])
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + SFTP_CONNECT_WAIT
+    pane, answered = None, False
+    try:
+        while loop.time() < deadline:
+            await asyncio.sleep(SFTP_POLL)
+            mine = here(await p.call("sftpPanes"))
+            pane = mine[0] if mine else pane
+            if mine and mine[0]["connected"]:
+                return mine[0], True
+            if mine and mine[0]["error"]:
+                await _sftp_close(p, mine[0])
+                raise RuntimeError(f"SFTP to {res['label']} failed: {mine[0]['error']}")
+            if not answered:
+                seen = await p.call("answerHostKey", res["address"], mode)
+                if seen and mode == "ask":      # the pane stays: the human answers it there
+                    raise RuntimeError(_hostkey_waiting(seen))
+                answered = bool(seen)
+    except asyncio.CancelledError:
+        if pane:
+            await _sftp_close(p, pane)
+        raise
+    raise RuntimeError(f"SFTP to {res['label']} did not connect within {SFTP_CONNECT_WAIT}s. "
+                       "The SFTP screen in Termius shows why; it was left open in case it is "
+                       "waiting for the human")
+
+
+async def _sftp_close(p: Page, pane: dict) -> None:
+    with contextlib.suppress(Exception):    # leaves a pane open: untidy, not a failed copy
+        await p.call("sftpClose", pane["side"], pane["host"])
+
+
+async def _sftp(host: str, timeout: int, **job) -> dict:
+    """Run one transfer to its end and return the job's last state. Raises unless done."""
+    if not _connect_allowed(host):
+        raise RuntimeError(f"host {host!r} is not in TERMIUS_CONNECT_ALLOW; nothing was opened.")
+    timeout = max(5, min(int(timeout), 3600))
+    async with Page() as p:
+        if p.windows > 1:
+            raise RuntimeError(_window_warning(p) + " Nothing was opened.")
+        res = await p.call("connectHost", host, True)       # resolves the label, opens nothing
+        async with _connect_lock("sftp.lock", "SFTP transfer"):
+            pane, opened = await _sftp_pane(p, res)
+            token, st = uuid.uuid4().hex[:8], {"state": "running"}
+            try:
+                await p.call("sftpStart", {**job, "token": token, "side": pane["side"],
+                                           "label": pane["host"], "idleMs": SFTP_IDLE_MS})
+                loop = asyncio.get_running_loop()
+                deadline, late = loop.time() + timeout, False
+                while st["state"] == "running":
+                    await asyncio.sleep(SFTP_POLL)
+                    st = await p.call("sftpJob", token)
+                    if st["state"] == "running" and loop.time() >= deadline:
+                        if late:
+                            break                           # it does not even stop
+                        late = await p.call("sftpCancel", token)
+                        deadline = loop.time() + 15         # to stop and tidy up
+            finally:
+                if st["state"] == "running":
+                    with contextlib.suppress(Exception):
+                        await p.call("sftpCancel", token)
+                        await asyncio.sleep(SFTP_POLL)
+                if opened:
+                    await _sftp_close(p, pane)
+    if st["state"] == "done":
+        return st
+    if st["state"] == "lost":
+        raise RuntimeError("Termius reloaded during the transfer; its outcome is unknown. "
+                           "Check the file before you retry")
+    why = f"not finished within {timeout}s" if late else st.get("error") or "unknown error"
+    msg = f"SFTP {job['dir']} on {res['label']} failed: {why}"
+    if st.get("placed"):
+        msg = f"SFTP put on {res['label']}: the new file is in place, but: {why}"
+    if st.get("previous"):
+        msg += f". The file that was there before is now {st['previous']}: move it back"
+    if st.get("left"):
+        msg += ". Still on the host: " + ", ".join(st["left"])
+    raise RuntimeError(msg)
+
+
+@mcp.tool(annotations=EXEC)
+async def sftp_put(host: str, local_path: str, remote_path: str, mode: str | None = None,
+                   overwrite: bool = False, timeout: int = 600) -> str:
+    """Upload a file of any size from this machine to a saved host, over Termius' own SFTP
+    screen (its saved credentials, no terminal tab). `remote_path` is the full path of the
+    file; its folder must exist. An existing file is refused unless `overwrite=true`, which
+    keeps its mode but makes the login user its owner.
+    It is written beside the target, checked for size, then renamed, so an interrupted
+    upload never leaves half a file under the real name. No sudo: for a root-owned place,
+    upload to /tmp and move it with run_command(sudo=true)."""
+    remote = _sftp_path(remote_path)
+    if mode is not None and not re.fullmatch(r"[0-7]{3,4}", mode):
+        raise ValueError(f"mode must be octal digits such as 755, not {mode!r}")
+    local = Path(local_path).expanduser().resolve()
+    if not local.is_file():
+        raise ValueError(f"no such file on this machine: {local}")
+    size = local.stat().st_size
+    st = await _sftp(host, timeout, dir="put", local=str(local), remote=remote, size=size,
+                     mode=int(mode, 8) if mode else None, overwrite=overwrite, maxBytes=0)
+    return (f"[{host}] {local} -> {st['path']} ({size} bytes, size checked on the host"
+            + (f", mode {mode}" if mode else "") + ")"
+            + (", replaced the old file" if st["replaced"] else ""))
+
+
+@mcp.tool(annotations=EXEC)
+async def sftp_get(host: str, remote_path: str, max_bytes: int = 1 << 30,
+                   timeout: int = 600) -> str:
+    """Download a file from a saved host over Termius' own SFTP screen and return its local
+    path (in TERMIUS_FILE_DIR, 0600) and size, never its contents. An earlier download of
+    the same name is replaced. No sudo: only files the login user can read."""
+    remote = _sftp_path(remote_path)
+    if max_bytes < 1:
+        raise ValueError("max_bytes must be at least 1")
+    folder = _private_dir(XFER_DIR, "TERMIUS_FILE_DIR")
+    local = folder / re.sub(r"[^A-Za-z0-9._-]", "_", remote.rsplit("/", 1)[-1])
+    part = folder / f".kc-{uuid.uuid4().hex[:8]}.part"
+    os.close(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    try:
+        st = await _sftp(host, timeout, dir="get", local=str(part), remote=remote, size=0,
+                         mode=None, overwrite=False, maxBytes=max_bytes)
+        if part.stat().st_size != st["bytes"]:
+            raise RuntimeError(f"{part.stat().st_size} of {st['bytes']} bytes were saved")
+        os.replace(part, local)
+    finally:
+        part.unlink(missing_ok=True)
+    return (f"[{host}] {remote_path} -> {local} ({st['bytes']} bytes)"
+            + (f"; the file was {st['total']} bytes when it started and is still growing"
+               if st["bytes"] > st["total"] > 0 else ""))
+
+
 @mcp.tool(annotations=EXEC)
 async def run_script(script: str | None = None, local_path: str | None = None,
                      host: str | None = None, session: str | None = None,
@@ -1355,7 +1641,7 @@ async def run_script(script: str | None = None, local_path: str | None = None,
         else:
             left = await _remove(p, s, [remote], timeout)
             note = f"\n(the script finished. {left})" if left else ""
-    return _fmt_result(s["name"], out, MAX_LINES) + note
+    return _fmt_result(s["name"], out, MAX_LINES, _userland_hint(s, out["rc"])) + note
 
 
 @mcp.tool(annotations=READ)
@@ -1954,10 +2240,10 @@ def _rc_bit(out: dict) -> str:
     return bit
 
 
-def _fmt_result(name: str, out: dict, cap: int) -> str:
+def _fmt_result(name: str, out: dict, cap: int, hint: str = "") -> str:
     """One short header line, then the output. The command itself is NOT repeated: the
     caller sent it and paying for it twice is the single largest waste in a long script."""
-    return f"[{name}]" + _rc_bit(out) + "\n" + (
+    return f"[{name}]" + _rc_bit(out) + hint + "\n" + (
         _cap(out["body"], cap) if out["body"] else "(no output)")
 
 

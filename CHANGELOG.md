@@ -3,6 +3,10 @@
 ## 0.5.0 - Unreleased
 
 ### Changed
+- **`run_on_host`, `run_script`, `put_file` and `get_file` close the tab they opened** when they are
+  done, instead of leaving it for a reuse that only the same process could make. `keep=true` leaves
+  it open and claimed. A tab they reused, or whose command did not finish, stays open.
+- Those tools run the read-only probe of `connect_host` once on a host nothing is known about.
 - **`TERMIUS_HOSTKEY` defaults to `ask` instead of `add`.** A first-time host key is no longer
   accepted for you: connecting reports the fingerprint and returns, and the next call uses the same
   tab once you have answered in Termius. Set `TERMIUS_HOSTKEY=add` for the old behaviour.
@@ -10,6 +14,9 @@
   connects. It used to go unnoticed, and an empty tab could be reported as dropped packets.
 
 ### Fixed
+- A command sent right after connecting could be refused because the login message was still being
+  printed. Connecting now waits for the prompt.
+- An error from the debug protocol itself was read as an empty answer.
 - Traffic to the debug port ignores proxy settings. With `HTTP_PROXY` or a system proxy set and
   loopback not excluded, the tab list and the websocket that carries terminal text could go to
   the proxy.
@@ -30,6 +37,14 @@
 - `get_file` creates its local copy as 0600 rather than tightening it after writing.
 
 ### Added
+- `sftp_put` and `sftp_get`: files of any size over Termius' own SFTP screen, with its saved
+  credentials and no terminal tab. An upload is written beside the target, checked for size and then
+  renamed, and an existing file is refused unless `overwrite=true`. A pane in use is never taken.
+- `run_on_host` with more than one result also writes each one, uncapped, to a `run-*.txt` in
+  `TERMIUS_FILE_DIR` as soon as that host is done. Its own files older than 7 days are removed.
+- What a probe finds out about a host (OS, kernel, shell) is remembered per label and address.
+  `list_hosts` shows it, and a command that exits with 2 or more names it.
+- `list_hosts` shows tags, and `query` also searches tags and OS.
 - `close_terminal(sessions)`: closes tabs agents opened and are done with. Without arguments it only
   lists them, including those left by sessions that have ended.
 - A Claude Code plugin, and a Python package so `uvx --from git+https://...` works without a clone.

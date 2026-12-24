@@ -141,6 +141,122 @@
   // saved host into a connection and hands it to the app, which opens a tab. Calling
   // the live instance means the app's own logic picks identity, jump hosts and keys;
   // nothing secret is read or passed by us.
+  // ---- SFTP ----
+  // Termius' SFTP screen: one panel component with two panes. Both live only while that
+  // screen has been opened once; `tempLoaderSession` is the app's own local-file session.
+  const sftpScreen = () => {
+    const root = document.getElementById('root');
+    const key = root && Object.keys(root).find(k => k.startsWith('__reactContainer'));
+    const queue = key ? [root[key]] : [];
+    const out = { panel: null, panes: [] };
+    for (let i = 0; i < queue.length && i < 90000; i++) {
+      const f = queue[i];
+      if (!f) continue;
+      const n = f.stateNode;
+      if (n && typeof n === 'object' && !(n instanceof Node)) {
+        if ('tempLoaderSession' in n && 'sftpSessionLeft' in n) out.panel = n;
+        if (n.props && n.props.sftpContainerId && typeof n.handleCloseConnection === 'function') out.panes.push(n);
+      }
+      if (f.child) queue.push(f.child);
+      if (f.sibling) queue.push(f.sibling);
+    }
+    return out;
+  };
+  const sftpPane = (side, label) => {
+    const hits = sftpScreen().panes.filter(c => c.props.sftpContainerId === side);
+    const host = hits.length === 1 && hits[0].props.host;
+    if (!host || host.label !== label) throw new Error(`the SFTP pane no longer holds ${JSON.stringify(label)}; nothing was done`);
+    return hits[0];
+  };
+  // On window, not in this closure: another server version may re-inject the bridge while
+  // a transfer runs, and its owner must still find it.
+  const sftpJobs = () => (window.__kcSftpJobs = window.__kcSftpJobs || new Map());
+  // The remote client rejects with bare strings ("No such file").
+  const reason = e => String((e && e.message) || e || 'unknown error').slice(0, 300);
+  // A call on a connection that has dropped never settles, so nothing is awaited unlimited.
+  const within = (p, ms, what) => new Promise((ok, no) => {
+    const t = setTimeout(() => no(new Error(`${what}: no answer in ${ms / 1000}s, the connection may have dropped`)), ms);
+    Promise.resolve(p).then(v => { clearTimeout(t); ok(v); }, e => { clearTimeout(t); no(e); });
+  });
+  const sftpCopy = (job, r, w, cap) => new Promise((ok, no) => {
+    let finished = false, over = false, last = Date.now();
+    const end = (fn, v) => { if (!over) { over = true; clearInterval(timer); fn(v); } };
+    const fail = e => {
+      if (over) return;
+      end(no, e);
+      try { r.unpipe(w); } catch (_) { /* already gone */ }
+      for (const s of [r, w]) { try { s.close(); } catch (_) { /* never opened */ } }
+    };
+    const timer = setInterval(() => {
+      if (job.cancelled) fail(new Error('cancelled'));
+      else if (Date.now() - last > job.idle) fail(new Error(`no data moved for ${job.idle / 1000}s, the connection may have dropped`));
+    }, 100);
+    r.on('data', d => {
+      job.bytes += d.length;
+      last = Date.now();
+      if (cap && job.bytes > cap) fail(new Error(`the file grew past max_bytes (${cap}) while it was read`));
+    });
+    r.on('error', fail);
+    w.on('error', fail);
+    w.on('finish', () => { finished = true; });
+    w.on('close', () => (finished ? end(ok) : fail(new Error('the file was closed before all of it was written'))));
+    r.pipe(w);
+  });
+  const sftpRun = async (job, remote, local, o) => {
+    const ask = (what, p) => {
+      if (job.cancelled) throw new Error('cancelled');
+      return within(p, job.idle, what);
+    };
+    const stat = async p => {
+      try { return await ask('stat', remote.getAttrs(p)); }
+      catch (e) { if (/no such file/i.test(reason(e))) return null; throw e; }
+    };
+    let path = o.remote;
+    let old = await stat(path);
+    if (old && old.isDirectory()) throw new Error(`${path} is a directory; give the full path of the file`);
+    if (old && old.isFile && !old.isFile()) throw new Error(`${path} is not a regular file`);
+    if (o.dir === 'get') {
+      if (!old) throw new Error(`${path}: no such file`);
+      if (old.size > o.maxBytes) throw new Error(`${path} is ${old.size} bytes, over max_bytes=${o.maxBytes}`);
+      job.total = old.size;
+      await sftpCopy(job, remote.createReadStream(path), local.createWriteStream(o.local, { mode: 0o600 }), o.maxBytes);
+      if (job.bytes < old.size) throw new Error(`only ${job.bytes} of ${old.size} bytes arrived`);
+      return;
+    }
+    if (old && !o.overwrite) throw new Error(`${path} already exists; nothing was changed. Pass overwrite=true to replace it`);
+    // Through a symlink: replace the file it points at, not the link.
+    if (old) path = await ask('realpath', remote.realpath(path));
+    const part = `${path}.kc-${o.token}.part`;
+    const mode = o.mode !== null ? o.mode : old ? old.mode & 0o7777 : null;
+    job.left = [part];
+    await sftpCopy(job, local.createReadStream(o.local), remote.createWriteStream(part, { mode: mode === null ? 0o644 : 0o600 }), 0);
+    const got = await stat(part);
+    if (!got || got.size !== job.total || job.bytes !== job.total) throw new Error(`the host has ${got ? got.size : 0} of ${job.total} bytes`);
+    if (mode !== null) await ask('chmod', remote.chmod(part, mode));
+    if (!old) {
+      if (await stat(path)) throw new Error(`${path} appeared during the transfer; it was not touched`);
+      await ask('rename', remote.rename(part, path));
+    } else {
+      // SFTP's rename does not replace a file, so the old one steps aside first.
+      const aside = `${path}.kc-${o.token}.old`;
+      job.previous = aside;
+      await ask('rename', remote.rename(path, aside));
+      try { await ask('rename', remote.rename(part, path)); }
+      catch (e) {
+        await within(remote.rename(aside, path), job.idle, 'restoring the old file');
+        job.previous = null;
+        throw e;
+      }
+      job.left = [aside];
+      job.previous = null;
+      job.placed = true;
+      await ask('delete', remote.unlink(aside));
+    }
+    job.left = [];
+    job.path = path;
+    job.replaced = !!old;
+  };
+
   const findHostsList = () => {
     const root = document.getElementById('root');
     const key = root && Object.keys(root).find(k => k.startsWith('__reactContainer'));
@@ -177,6 +293,7 @@
           auth: ident ? (ident.ssh_key ? 'key' : ident.password ? 'password' : 'none') : 'none',
           jump_hosts: (h.connectionPath || []).length > 1 ? (h.connectionPath.length - 1) : 0,
           os: h.os_name || null,
+          tags: (h.tags || []).map(t => (typeof t === 'string' ? t : t && t.label)).filter(t => typeof t === 'string'),
         };
       });
     },
@@ -304,6 +421,84 @@
         if (f.sibling) queue.push(f.sibling);
       }
       throw new Error('Termius tab strip not found; nothing was closed');
+    },
+
+    // What the two SFTP panes hold. `host` is null for an empty pane, 'localhost' for this
+    // machine; `edited` counts remote files the human has open in an editor from there.
+    sftpPanes() {
+      return sftpScreen().panes.map(c => {
+        const h = c.props.host;
+        return {
+          side: c.props.sftpContainerId,
+          host: !h ? null : typeof h === 'string' ? h : h.label || null,
+          address: h && typeof h === 'object' ? h.address || null : null,
+          local: typeof h === 'string',
+          connected: !!(c.session && c.state.connectedHostName),
+          edited: typeof c.getSftpContainerChangedFiles === 'function' ? c.getSftpContainerChangedFiles().length : 0,
+          error: c.state.connectionError ? reason(c.state.connectionError) : null,
+        };
+      });
+    },
+
+    // The hosts list's own "connect in SFTP": fills an EMPTY pane, never replaces one.
+    sftpOpen(label) {
+      const { panes } = sftpScreen();
+      if (panes.length && panes.every(c => c.props.host)) throw new Error('both SFTP panes are in use; nothing was opened');
+      const list = findHostsList();
+      if (!list || typeof list.handleConnectInSftp !== 'function') throw new Error('unsupported Termius version: no SFTP connect on the hosts list');
+      const live = ((list.props && list.props.hosts) || []).filter(h => h.label === label);
+      if (live.length !== 1) throw new Error(`Hosts list holds ${live.length} live entries for ${JSON.stringify(label)}; nothing was opened`);
+      list.handleConnectInSftp(live[0]);
+      return true;
+    },
+
+    sftpClose(side, label) {
+      const c = sftpPane(side, label);
+      if (typeof c.getSftpContainerChangedFiles === 'function' && c.getSftpContainerChangedFiles().length) throw new Error('files opened from this pane have unsaved uploads');
+      c.handleCloseConnection();
+      return true;
+    },
+
+    // Starts a transfer and returns at once; sftpJob() reports on it. o = {token, side,
+    // label, dir: 'put'|'get', local, remote, size, mode, overwrite, maxBytes, idleMs}
+    sftpStart(o) {
+      const { panel } = sftpScreen();
+      const pane = sftpPane(o.side, o.label);
+      const local = panel && panel.tempLoaderSession && panel.tempLoaderSession.client;
+      const remote = pane.session && pane.session.client;
+      if (!remote) throw new Error('the SFTP connection has dropped; nothing was transferred');
+      for (const c of [local, remote]) {
+        for (const f of ['getAttrs', 'createReadStream', 'createWriteStream', 'rename', 'unlink', 'realpath', 'chmod']) {
+          if (!c || typeof c[f] !== 'function') throw new Error(`unsupported Termius version: SFTP client has no ${f}`);
+        }
+      }
+      const job = { state: 'running', bytes: 0, total: o.size || 0, idle: o.idleMs || 30000, left: [], previous: null };
+      sftpJobs().set(o.token, job);
+      sftpRun(job, remote, local, o).then(() => { job.state = 'done'; }, async e => {
+        job.error = reason(e);
+        if (!job.placed) {
+          for (const p of [...job.left]) {
+            try { await within(remote.unlink(p), 5000, 'delete'); job.left = job.left.filter(x => x !== p); }
+            catch (x) { if (/no such file/i.test(reason(x))) job.left = job.left.filter(y => y !== p); }
+          }
+        }
+        job.state = 'failed';
+      });
+      return true;
+    },
+
+    sftpJob(token) {
+      const j = sftpJobs().get(token);
+      if (!j) return { state: 'lost' };
+      if (j.state !== 'running') sftpJobs().delete(token);
+      return { state: j.state, bytes: j.bytes, total: j.total, error: j.error || null, left: [...j.left],
+        previous: j.previous, placed: !!j.placed, path: j.path || null, replaced: !!j.replaced };
+    },
+
+    sftpCancel(token) {
+      const j = sftpJobs().get(token);
+      if (j) j.cancelled = true;
+      return !!j;
     },
 
     // First-time host-key prompt ("The authenticity of <address> can not be established").

@@ -36,11 +36,12 @@ function fakeTerminal(rows, cursorY = rows.length - 1, cursorX = 0) {
 }
 
 // ---- fake Termius renderer --------------------------------------------------
-function load({ terminals = {}, sessions = [], mounted = [], withPool = true, state = {}, hostsList = null, buttons = [], tabs = [], workspaces = {}, strip = null } = {}) {
+function load({ terminals = {}, sessions = [], mounted = [], withPool = true, state = {}, hostsList = null, buttons = [], tabs = [], workspaces = {}, strip = null, screen = [] } = {}) {
   const mediatorMap = new Map(
     Object.entries(terminals).map(([id, t]) => [id, { terminalApi: { id, terminal: t } }]));
   const stripFiber = strip ? { memoizedProps: { tabs, onCloseTab: strip } } : null;
-  const listFiber = hostsList ? { memoizedProps: null, stateNode: hostsList, sibling: stripFiber } : stripFiber;
+  const screenFiber = screen.reduceRight((sibling, stateNode) => ({ memoizedProps: null, stateNode, sibling }), stripFiber);
+  const listFiber = hostsList ? { memoizedProps: null, stateNode: hostsList, sibling: screenFiber } : screenFiber;
   const poolFiber = { memoizedProps: { singletons: { mediatorPool: { mediatorMap } } }, sibling: listFiber };
   const storeFiber = {
     memoizedProps: {
@@ -62,7 +63,8 @@ function load({ terminals = {}, sessions = [], mounted = [], withPool = true, st
     contains: el => mountedEls.has(el),
   };
   // Map is shared with the sandbox: bridge.js does `instanceof Map`, which fails across realms.
-  const ctx = vm.createContext({ window: {}, document, Node: class {}, Map, console });
+  const ctx = vm.createContext({ window: {}, document, Node: class {}, Map, console,
+    setTimeout, clearTimeout, setInterval, clearInterval });
   vm.runInContext(SOURCE, ctx);
   return ctx.window.__kc;
 }
@@ -74,15 +76,16 @@ const SESSION = (id, extra = {}) => ({ id, title: 'T-' + id, connectionProtocol:
 test('hosts() returns whitelisted fields only', () => {
   const kc = load({ state: { entities: { hosts: [{
     label: 'web-1', address: '10.0.0.5', os_name: 'linux', group: { label: 'prod' },
+    tags: [{ label: 'cookie', secret: 'TAG-SECRET' }, 'plain', null],
     password: 'HOST-SECRET', privateKey: 'HOST-KEY',
     ssh_config: { port: 22, identity: { label: 'deploy', username: 'deploy',
       password: 'IDENT-SECRET', ssh_key: { label: 'k1', private_key: 'PEM-SECRET' } } },
     connectionPath: [{}, {}],
   }] } } });
   const out = JSON.stringify(kc.hosts());
-  for (const s of ['HOST-SECRET', 'HOST-KEY', 'IDENT-SECRET', 'PEM-SECRET']) assert.ok(!out.includes(s), s);
+  for (const s of ['HOST-SECRET', 'HOST-KEY', 'IDENT-SECRET', 'PEM-SECRET', 'TAG-SECRET']) assert.ok(!out.includes(s), s);
   assert.deepEqual(plain(kc.hosts()[0]), { label: 'web-1', address: '10.0.0.5', port: 22, group: 'prod',
-    username: 'deploy', identity: 'deploy', auth: 'key', jump_hosts: 1, os: 'linux' });
+    username: 'deploy', identity: 'deploy', auth: 'key', jump_hosts: 1, os: 'linux', tags: ['cookie', 'plain'] });
 });
 
 test('keychain() reports whether a password exists, never the password or key material', () => {
@@ -419,4 +422,124 @@ test('typeHostPassword refuses a local tab with no saved host', () => {
 test('typeHostPassword refuses an unknown session', () => {
   const kc = load({ terminals: {}, sessions: [] });
   assert.throws(() => kc.typeHostPassword('zz'), /no such session/);
+});
+
+// ---- SFTP --------------------------------------------------------------------
+// The remote side as Termius shows it: bare-string rejections, attributes on getters, a
+// rename that never replaces, and calls that never settle once the connection is gone.
+const { Readable, Writable } = require('node:stream');
+function remoteFs(files, opts = {}) {
+  const attrs = f => ({ size: f.data.length, mode: f.mode, isDirectory: () => !!f.dir, isFile: () => !f.dir });
+  const hangs = () => new Promise(() => {});
+  const c = {
+    files, opts, log: [],
+    getAttrs: async p => { if (opts.dropped) return hangs(); if (!files[p]) throw 'No such file'; return attrs(files[files[p].link || p]); },
+    realpath: async p => (files[p] && files[p].link) || p,
+    rename: async (a, b) => {
+      c.log.push(`rename ${a} ${b}`);
+      if (opts.failRename && opts.failRename(a, b)) throw 'Failure';
+      if (files[b]) throw 'Failure';
+      files[b] = files[a]; delete files[a];
+    },
+    unlink: async p => { if (!files[p]) throw 'No such file'; delete files[p]; },
+    chmod: async (p, m) => { files[p].mode = m; },
+    createReadStream: p => Readable.from([files[p].data]),
+    createWriteStream: (p, { mode }) => {
+      if (opts.denied) { const w = new Writable({ write() {} }); w.close = () => {}; setTimeout(() => w.emit('error', 'Permission denied'), 1); return w; }
+      files[p] = { data: Buffer.alloc(0), mode };
+      const w = new Writable({ write(d, e, cb) { if (opts.stall) return; if (!opts.lossy) files[p].data = Buffer.concat([files[p].data, d]); cb(); } });
+      w.close = () => w.destroy();
+      return w;
+    },
+  };
+  return c;
+}
+function sftp(files, opts = {}, pane = {}) {
+  const remote = remoteFs(files, opts);
+  const local = remoteFs({ '/l': { data: Buffer.from('new data'), mode: 0o600 } });
+  const closed = [];
+  const right = { props: { sftpContainerId: 'right', host: { label: 'web-1', address: '10.0.0.5', password: 'HOST-SECRET' } },
+    state: { connectedHostName: 'web-1' }, session: { client: remote }, getSftpContainerChangedFiles: () => [],
+    handleCloseConnection: () => closed.push('right'), ...pane };
+  const panel = { sftpSessionLeft: null, tempLoaderSession: { client: local } };
+  const kc = load({ screen: [panel, right] });
+  const go = async (o = {}) => {
+    kc.sftpStart({ token: 't', side: 'right', label: 'web-1', dir: 'put', local: '/l', remote: '/r', size: 8, mode: null,
+      overwrite: false, maxBytes: 100, idleMs: 300, ...o });
+    if (o.cancel) kc.sftpCancel('t');
+    for (;;) { const j = plain(kc.sftpJob('t')); if (j.state !== 'running') return j; await new Promise(r => setTimeout(r, 10)); }
+  };
+  return { kc, remote, local, closed, go, right };
+}
+
+test('sftp put writes beside the target and renames; nothing else is left', async () => {
+  const s = sftp({});
+  const j = await s.go({ mode: 0o755 });
+  assert.equal(j.state, 'done', j.error);
+  assert.deepEqual(Object.keys(s.remote.files), ['/r']);
+  assert.equal(String(s.remote.files['/r'].data), 'new data');
+  assert.equal(s.remote.files['/r'].mode, 0o755);
+  assert.deepEqual(s.remote.log, ['rename /r.kc-t.part /r']);
+  assert.equal(plain(s.kc.sftpJob('t')).state, 'lost');           // reported once, then forgotten
+});
+
+test('sftp put refuses an existing file, and replaces it through a symlink when told to', async () => {
+  const s = sftp({ '/r': { data: Buffer.from('x'), mode: 0o777, link: '/real' }, '/real': { data: Buffer.from('old'), mode: 0o640 } });
+  assert.match((await s.go()).error, /already exists/);
+  assert.equal(String(s.remote.files['/real'].data), 'old');
+  const j = await s.go({ overwrite: true });
+  assert.ok(j.state === 'done' && j.replaced && j.path === '/real', j.error);
+  assert.equal(String(s.remote.files['/real'].data), 'new data');
+  assert.equal(s.remote.files['/real'].mode, 0o640);              // the old file's mode
+  assert.deepEqual(Object.keys(s.remote.files), ['/r', '/real']);
+});
+
+test('a failed swap puts the old file back', async () => {
+  const s = sftp({ '/r': { data: Buffer.from('old'), mode: 0o600 } }, { failRename: a => a.endsWith('.part') });
+  const j = await s.go({ overwrite: true });
+  assert.ok(j.state === 'failed' && j.previous === null);
+  assert.deepEqual(Object.keys(s.remote.files), ['/r']);
+  assert.equal(String(s.remote.files['/r'].data), 'old');
+});
+
+test('if the old file cannot be put back either, its new name is reported', async () => {
+  const s = sftp({ '/r': { data: Buffer.from('old'), mode: 0o600 } }, { failRename: (a, b) => b === '/r' });
+  const j = await s.go({ overwrite: true });
+  assert.equal(j.previous, '/r.kc-t.old');
+  assert.equal(String(s.remote.files['/r.kc-t.old'].data), 'old');
+});
+
+test('denied, stalled, short, cancelled and dropped uploads fail and leave no part file', async () => {
+  for (const [opts, o, why] of [[{ denied: true }, {}, /Permission denied/], [{ stall: true }, {}, /no data moved/],
+    [{ lossy: true }, {}, /0 of 8 bytes/], [{}, { cancel: true }, /cancelled/], [{ dropped: true }, {}, /no answer in 0\.3s/]]) {
+    const s = sftp({}, opts);
+    const j = await s.go(o);
+    assert.equal(j.state, 'failed');
+    assert.match(j.error, why);
+    assert.deepEqual([Object.keys(s.remote.files), j.left], [[], []]);
+  }
+});
+
+test('sftp get checks what it is about to read', async () => {
+  const s = sftp({ '/r': { data: Buffer.from('remote'), mode: 0o600 }, '/d': { data: Buffer.alloc(0), dir: true } });
+  assert.equal((await s.go({ dir: 'get', local: '/out' })).bytes, 6);
+  assert.equal(String(s.local.files['/out'].data), 'remote');
+  assert.match((await s.go({ dir: 'get', maxBytes: 5 })).error, /over max_bytes/);
+  assert.match((await s.go({ dir: 'get', remote: '/none' })).error, /no such file/);
+  assert.match((await s.go({ dir: 'get', remote: '/d' })).error, /is a directory/);
+});
+
+test('panes: only whitelisted fields, only an empty one is filled, only the named one is closed', () => {
+  const s = sftp({});
+  assert.ok(!JSON.stringify(s.kc.sftpPanes()).includes('HOST-SECRET'));
+  assert.equal(s.kc.sftpPanes()[0].connected, true);
+  assert.throws(() => s.kc.sftpOpen('web-1'), /both SFTP panes are in use/);
+  assert.throws(() => s.kc.sftpClose('right', 'db-1'), /no longer holds/);
+  s.kc.sftpClose('right', 'web-1');
+  assert.deepEqual(s.closed, ['right']);
+  const edited = sftp({}, {}, { getSftpContainerChangedFiles: () => [1] });
+  assert.throws(() => edited.kc.sftpClose('right', 'web-1'), /unsaved/);
+  const gone = sftp({}, {}, { session: null });
+  assert.equal(gone.kc.sftpPanes()[0].connected, false);
+  assert.throws(() => gone.kc.sftpStart({ side: 'right', label: 'web-1' }), /has dropped/);
 });
