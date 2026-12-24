@@ -778,15 +778,15 @@ def _hostkey_waiting(prompt: dict) -> str:
 
 def _said_nothing(s: dict) -> str:
     """An empty tab is itself the answer, not a reason to go and look. Termius writes a
-    refused port, a rejected credential, a host-key prompt and a DNS failure into the
-    tab; with no route at all it writes nothing and ssh's own timeout never arrives
+    refused port, a rejected credential and a DNS failure into the tab; with no route at all it writes nothing and ssh's own timeout never arrives
     (verified 2026-12-03 with the VPN down: DISCONNECTED, not one character on screen).
     So silence points outward -- at this machine's path to the host, not at the host."""
     where = f" from {s['address']}" if s.get("address") else ""
     return ("nothing was printed at all" + where + ", so the packets are being dropped on "
             "the way out: no route to the host (VPN down?) or a firewall discarding them. "
-            "A refused port, a rejected credential, a host-key prompt or a DNS failure "
-            "would each have written a line. Check this machine's route, not the host")
+            "A refused port, a rejected credential or a DNS failure would each have written "
+            "a line. Check this machine's route, not the host -- unless Termius is showing "
+            "a dialog, such as a host-key prompt for a jump host")
 
 
 async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
@@ -816,6 +816,13 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
                             "label": res["label"], "new_claim": new_claim}
             if dry_run:
                 return {"kind": "dry-open", "label": res["label"], "address": res["address"]}
+            mode = _hostkey_mode()
+            if mode == "ask":
+                # A prompt nobody has answered yet: a second tab would only raise a second
+                # prompt for the same address, and then neither can be told apart.
+                pending = await p.call("answerHostKey", res["address"], mode)
+                if pending:
+                    raise RuntimeError(_hostkey_waiting(pending) + ". No tab was opened.")
             res = await p.call("connectHost", host, False)
             want = (res["label"] or "").lower()
             loop = asyncio.get_running_loop()
@@ -824,7 +831,6 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
             hostkey = None          # what we pressed on a first-time host-key prompt
             waiting = None          # ask mode: the prompt a human still has to answer
             hostkey_err = None
-            mode = _hostkey_mode()
             while True:
                 await asyncio.sleep(0.5)
                 new = [s for s in await p.call("sessions")
@@ -834,12 +840,14 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
                     try:
                         seen = await p.call("answerHostKey", res["address"], mode)
                         if mode == "ask":
-                            waiting = seen      # re-read each round: they may answer it
+                            waiting = seen
                         else:
                             hostkey = seen
                     except RuntimeError as e:      # several prompts name it: leave to the human
                         hostkey_err = str(e)
-                if len(new) > 1 or (len(new) == 1 and new[0]["connected"]) \
+                # A person may take minutes, and every other session's connect is waiting
+                # on this lock. Report the prompt now; the next call reuses the tab.
+                if waiting or len(new) > 1 or (len(new) == 1 and new[0]["connected"]) \
                         or loop.time() >= deadline:
                     break
             if len(new) != 1:
@@ -859,9 +867,14 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
         else:
             # The prompt is a dialog, not terminal text, so the tab itself is empty and
             # would be misread as packets being dropped.
-            trouble = _hostkey_waiting(waiting) if waiting else await _connect_trouble(p, s)
+            if waiting:
+                trouble = _hostkey_waiting(waiting)
+            elif hostkey_err:
+                trouble = f"Host-key prompt left unanswered: {hostkey_err}"
+            else:
+                trouble = await _connect_trouble(p, s)
     return {"kind": "opened", "s": s, "wait": wait, "hostkey": hostkey, "new_claim": True,
-            "hostkey_err": hostkey_err, "facts": facts, "facts_err": facts_err,
+            "waiting": waiting, "facts": facts, "facts_err": facts_err,
             "trouble": trouble}
 
 
@@ -891,7 +904,7 @@ async def connect_host(host: str, dry_run: bool = False, wait: int = 30,
     hostkey, facts = r["hostkey"], r["facts"]
     state = "connected"
     if not s["connected"]:
-        state = f"NOT connected after {r['wait']}s — " + (
+        state = "NOT connected" + ("" if r["waiting"] else f" after {r['wait']}s") + " — " + (
             r.get("trouble") or "read_terminal to see why, do not guess an answer")
     if facts:
         state += " — " + "; ".join(f"{k}={facts[k]}" for k in PROBE_FIELDS if k in facts)
@@ -902,8 +915,6 @@ async def connect_host(host: str, dry_run: bool = False, wait: int = 30,
         note = (f" First-time host key {hostkey['fingerprint'] or '(fingerprint unreadable)'} "
                 f"for {hostkey['address']} was accepted via \"{hostkey['pressed']}\" "
                 "(TERMIUS_HOSTKEY); verify it if this host is new to you.")
-    elif r["hostkey_err"]:
-        note = f" Host-key prompt left unanswered: {r['hostkey_err']}"
     return (f"[{s['name']}] opened as tab {s['id'][:8]} — {state}.{note} Claimed by this "
             f"session; use session='{s['id'][:8]}'.")
 
