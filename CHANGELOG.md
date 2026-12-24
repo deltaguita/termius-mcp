@@ -20,9 +20,10 @@
   `list_terminal_sessions`, now fail there.
 - `run_script` that did not finish by `timeout` returned only "tab is blocked": its cleanup hit the
   block and replaced the output. It now returns the output so far, says the script may still be
-  running, and names the temp file left on the host. A failed cleanup no longer hides a result.
-- A name shared by several tabs lists only those tabs, not every open one, and resolves to the one
-  this session has claimed when there is exactly one.
+  running, and names the temp file left on the host. A failed cleanup no longer hides a result, and
+  a failed upload names the staging file it could not remove.
+- A name shared by several tabs lists only those tabs, not every open one, and reading or typing
+  resolves to the connected one this session has claimed when there is exactly one.
 - Leaving out `session` with many tabs open names at most 8 of them.
 - `run_on_host` counts a host whose command did not finish as such, not as `ok`.
 - `get_file` creates its local copy as 0600 rather than tightening it after writing.

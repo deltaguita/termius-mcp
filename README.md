@@ -100,8 +100,9 @@ Not included: opening a local terminal or a new window, connecting to an address
 | `get_file(remote_path, host \| session, max_bytes=65536, timeout=60, inline=false, keep=false)` | **execute** | Copies a file to this machine (`TERMIUS_FILE_DIR`, 0600) and returns its path, size and md5; `inline=true` also returns small text. Anything over `max_bytes` is refused |
 
 `session` accepts an id prefix, a tab name (host label; `Local Terminal` for local tabs) or an
-address, case-insensitively. When several tabs match, the one this session has
-claimed is used if there is exactly one; otherwise the call is refused and the matches are listed. With exactly
+address, case-insensitively. When several tabs match, reading and typing use the
+connected one this session has claimed, if there is exactly one; otherwise, and always for
+`claim_terminal` and `release_terminal`, the call is refused and the matches are listed. With exactly
 one open tab it may be omitted; with several, read tools fall back to the active tab but **input
 tools and claims always require it**.
 

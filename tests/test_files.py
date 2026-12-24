@@ -490,23 +490,84 @@ def test_a_script_that_times_out_returns_its_output_and_where_it_is(sh, monkeypa
         left.unlink(missing_ok=True)
 
 
+def _hang(monkeypatch, needle):
+    """Commands containing `needle` never finish; everything else really runs."""
+    real = server._run_one
+
+    async def one(p, s, typed, timeout, sudo_mark=None):
+        if needle in typed:
+            return {"status": "timeout", "rc": None, "body": []}
+        return await real(p, s, typed, timeout, sudo_mark)
+    monkeypatch.setattr(server, "_run_one", one)
+
+
+def _named(text, ext):
+    return Path(re.search(rf"/tmp/\.kc-\w+\.{ext}", text).group())
+
+
 def test_a_cleanup_that_fails_does_not_hide_the_result(sh, monkeypatch):
-    async def cannot(*a):
-        return False
-    monkeypatch.setattr(server, "_remove", cannot)
+    real = server._run_one
+
+    async def one(p, s, typed, timeout, sudo_mark=None):
+        if typed.startswith("rm -f") and typed.endswith(".sh"):
+            return {"status": "done", "rc": 1, "body": ["rm: denied"]}
+        return await real(p, s, typed, timeout, sudo_mark)
+    monkeypatch.setattr(server, "_run_one", one)
     out = run(server.run_script(script="echo hi\nexit 3\n", session=TAB, timeout=20))
-    left = re.search(r"/tmp/\.kc-\w+\.sh", out).group()
-    Path(left).unlink()
-    assert "exit=3" in out and "hi" in out and "could not be removed" in out
+    left = _named(out, "sh")
+    assert left.exists()
+    left.unlink()
+    assert "exit=3" in out and "hi" in out and "the script finished" in out
+    assert "The tab is blocked" not in out
 
 
-def test_a_failed_run_keeps_its_own_error_when_cleanup_fails_too(sh, monkeypatch):
-    async def refused(*a, **k):
-        raise server.SudoRefused("sudo could not be authorised.")
-
-    async def cannot(*a):
-        return False
-    monkeypatch.setattr(server, "_put_bytes", refused)
-    monkeypatch.setattr(server, "_remove", cannot)
-    with pytest.raises(RuntimeError, match=r"could not be authorised.*still be on the host as /tmp/"):
+def test_an_upload_that_hangs_names_the_staging_file_not_the_script(sh, monkeypatch):
+    """The payload sits in the .b64; the .sh was never created, so naming it is wrong."""
+    _hang(monkeypatch, "printf '%s'")
+    with pytest.raises(RuntimeError, match="writing chunk 1/1 failed") as e:
         run(server.run_script(script="echo hi\n", session=TAB, timeout=5))
+    text = str(e.value)
+    assert _named(text, "b64") and ".sh" not in text
+    assert f"send_key('ctrl-c', session='{TAB[:8]}')" in text
+    assert f"claim_terminal('{TAB[:8]}')" in text
+
+
+def test_a_hang_while_decoding_names_both_files(sh, monkeypatch):
+    _hang(monkeypatch, "base64 -d")
+    with pytest.raises(RuntimeError, match="decoding on the host failed") as e:
+        run(server.run_script(script="echo hi\n", session=TAB, timeout=5))
+    _named(str(e.value), "b64").unlink(missing_ok=True)
+    assert _named(str(e.value), "sh")
+
+
+def test_put_file_never_offers_to_remove_the_destination(sh, monkeypatch, tmp_path):
+    _hang(monkeypatch, "base64 -d")
+    with pytest.raises(RuntimeError) as e:
+        run(server.put_file(str(tmp_path / "mine.conf"), content="x", session=TAB, timeout=5))
+    _named(str(e.value), "b64").unlink(missing_ok=True)
+    assert "mine.conf" not in str(e.value)
+
+
+def test_an_already_blocked_tab_claims_nothing_was_left(sh):
+    server._mark_dirty(TAB, "an earlier command")
+    with pytest.raises(RuntimeError, match="Nothing was typed") as e:
+        run(server.run_script(script="echo hi\n", session=TAB, timeout=5))
+    assert "still on the host" not in str(e.value) and term(sh).ran == []
+
+
+def test_cleanup_waits_for_the_prompt_to_come_back(sh, monkeypatch):
+    """After a refused sudo password the ctrl-c takes a moment; one try left the script."""
+    real, tries = server._exec, []
+
+    async def busy(p, s, command, timeout, sudo=False):
+        if sudo:
+            raise server.SudoRefused("sudo could not be authorised.")
+        if command.startswith("rm -f") and command.endswith(".sh"):
+            tries.append(command)
+            if len(tries) < 3:
+                raise RuntimeError("cursor is not at a shell prompt")
+        return await real(p, s, command, timeout, sudo)
+    monkeypatch.setattr(server, "_exec", busy)
+    with pytest.raises(server.SudoRefused):
+        run(server.run_script(script="echo hi\n", session=TAB, timeout=5, sudo=True))
+    assert len(tries) == 3 and not Path(tries[0].split()[-1]).exists()

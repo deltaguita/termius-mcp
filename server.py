@@ -243,7 +243,8 @@ def _window_warning(page: Page) -> str:
             "windows to type.")
 
 
-async def _resolve(page: Page, session: str | None, strict: bool = False) -> dict:
+async def _resolve(page: Page, session: str | None, strict: bool = False,
+                   prefer_mine: bool = True) -> dict:
     # strict = the caller is about to type (or claim). Never type while part of the
     # tab list is invisible: a name that matches one tab here may exist twice.
     if strict and page.windows > 1:
@@ -261,8 +262,11 @@ async def _resolve(page: Page, session: str | None, strict: bool = False) -> dic
             return hits[0]
         if hits:
             # Input only ever works on a tab this session has claimed, so when exactly one
-            # of the namesakes is ours there is nothing left to guess.
-            mine = [s for s in hits if _mine(_read_claim(s["id"]))]
+            # of the namesakes is ours there is nothing left to guess. Claiming and
+            # releasing pass prefer_mine=False: "claim the other web-1" is a real request,
+            # and answering it with the one already held would misdirect what follows.
+            mine = [s for s in hits if prefer_mine and s["connected"]
+                    and _mine(_read_claim(s["id"]))]
             if len(mine) == 1:
                 return mine[0]
             # List the namesakes only. Naming every open tab here read as if they had all
@@ -1118,8 +1122,41 @@ async def _step(p: Page, s: dict, command: str, timeout: int, what: str) -> dict
     return out
 
 
-async def _put_bytes(p: Page, s: dict, data: bytes, remote: str, timeout: int) -> str:
-    """Type `data` into `remote` and return the md5 both sides agree on."""
+def _leftover(s: dict, paths: list[str]) -> str:
+    tid = s["id"][:8]
+    text = f"Possibly still on the host: {' '.join(paths)}. "
+    if _dirty_reason(s["id"]):
+        text += (f"The tab is blocked: claim_terminal('{tid}') if you no longer hold it, "
+                 f"send_key('ctrl-c', session='{tid}') to interrupt what is running, then ")
+    return text + "remove it with rm -f."
+
+
+async def _remove(p: Page, s: dict, paths: list[str], timeout: int) -> str:
+    """Delete temp files on the host. Returns "" or a sentence on what may be left and how
+    to clear it. Never raises: a cleanup that fails must not replace the result, or the
+    error, it is cleaning up after."""
+    for attempt in range(3):
+        if attempt:
+            await asyncio.sleep(0.5)        # after a ctrl-c the prompt takes a moment
+        try:
+            out = await _exec(p, s, "rm -f " + " ".join(map(shlex.quote, paths)),
+                              min(timeout, 30))
+        except Exception:                   # refused: nothing was run
+            if _dirty_reason(s["id"]):
+                break
+            continue
+        if out["status"] == "done" and out["rc"] == 0:
+            return ""
+        break
+    return _leftover(s, paths)
+
+
+async def _put_bytes(p: Page, s: dict, data: bytes, remote: str, timeout: int,
+                     scratch: bool = False) -> str:
+    """Type `data` into `remote` and return the md5 both sides agree on. On failure the
+    staging file is removed, and `remote` too when it is `scratch` (this server's own temp
+    file); whatever could not be removed is named in the error."""
+    _raise_if_dirty(s)                      # before there is anything to clean up
     if len(data) > XFER_MAX:
         raise ValueError(f"{len(data)} bytes is over the {XFER_MAX} byte cap for typing a "
                          "file into a terminal; split it or use a real transfer")
@@ -1128,6 +1165,7 @@ async def _put_bytes(p: Page, s: dict, data: bytes, remote: str, timeout: int) -
     stage = f"/tmp/.kc-{uuid.uuid4().hex[:8]}.b64"
     qs = shlex.quote(stage)
     chunks = [b64[i:i + XFER_CHUNK] for i in range(0, len(b64), XFER_CHUNK)] or [""]
+    made = [stage]
     try:
         for i, chunk in enumerate(chunks):
             # umask 077 while it is created: the staging file holds the whole payload and
@@ -1136,20 +1174,26 @@ async def _put_bytes(p: Page, s: dict, data: bytes, remote: str, timeout: int) -
             await _step(p, s, f"( umask 077; printf '%s' {shlex.quote(chunk)} "
                               f"{'>' if i == 0 else '>>'} {qs} )",
                         timeout, f"writing chunk {i + 1}/{len(chunks)}")
+        if scratch:
+            made.append(remote)
         await _step(p, s, f"( umask 077; {B64_DEC.format(src=qs, dst=q)} )", timeout,
                     "decoding on the host")
         out = await _step(p, s, MD5.format(src=q), timeout, "checksumming on the host")
-    finally:
+        remote_md5 = (out["body"][-1].split()[0] if out["body"] else "")
+        local_md5 = hashlib.md5(data).hexdigest()
+        if remote_md5 != local_md5:
+            raise RuntimeError(f"the file arrived corrupted: host md5 "
+                               f"{remote_md5 or '(none)'} != local {local_md5}; {remote} "
+                               "may be partial.")
+    except Exception as e:
         # From the first chunk on, so a failure half way does not leave the payload
-        # sitting in /tmp on the host. A blocked tab is not typed into: the staging file
-        # stays there instead, and the caller is told the tab needs ctrl-c.
-        with contextlib.suppress(Exception):
-            await _exec(p, s, f"rm -f {qs}", timeout)
-    remote_md5 = (out["body"][-1].split()[0] if out["body"] else "")
-    local_md5 = hashlib.md5(data).hexdigest()
-    if remote_md5 != local_md5:
-        raise RuntimeError(f"the file arrived corrupted: host md5 {remote_md5 or '(none)'} "
-                           f"!= local {local_md5}; {remote} may be partial")
+        # sitting in /tmp on the host. A blocked tab is not typed into: the files stay
+        # there instead, and the caller is told which and how to clear them.
+        left = await _remove(p, s, made, timeout)
+        if left:
+            raise RuntimeError(f"{str(e).rstrip('.')}. {left}") from e
+        raise
+    await _remove(p, s, [stage], timeout)
     return local_md5
 
 
@@ -1253,16 +1297,6 @@ async def get_file(remote_path: str, host: str | None = None, session: str | Non
     return head
 
 
-async def _remove(p: Page, s: dict, quoted: str, timeout: int) -> bool:
-    """Delete a temp file on the host. Never raises: a cleanup that fails must not
-    replace the result, or the error, it is cleaning up after."""
-    try:
-        out = await _exec(p, s, f"rm -f {quoted}", min(timeout, 30))
-    except Exception:
-        return False
-    return out["status"] == "done" and out["rc"] == 0
-
-
 @mcp.tool(annotations=EXEC)
 async def run_script(script: str | None = None, local_path: str | None = None,
                      host: str | None = None, session: str | None = None,
@@ -1297,29 +1331,25 @@ async def run_script(script: str | None = None, local_path: str | None = None,
             raise ValueError("interpreter is empty")
         runner = " ".join(shlex.quote(w) for w in words) + f" {q}"
     async with _target(host, session, timeout, keep) as (p, s):
+        await _put_bytes(p, s, text.encode(), remote, min(timeout, 120), scratch=True)
         try:
-            await _put_bytes(p, s, text.encode(), remote, min(timeout, 120))
             if shebang and not interpreter:
                 await _step(p, s, f"chmod 700 {q}", timeout, "chmod")
             out = await _exec(p, s, f"{runner}{(' ' + args) if args else ''}",
                               timeout, sudo=sudo)
-        except BaseException as e:
-            # Covers a failed upload too: the script is the caller's text, and leaving
-            # it in /tmp on the host is exactly what this tool exists to avoid.
-            if not await _remove(p, s, q, timeout) and isinstance(e, RuntimeError):
-                raise RuntimeError(f"{e} The script may still be on the host as "
-                                   f"{remote}.") from e
+        except Exception as e:
+            left = await _remove(p, s, [remote], timeout)
+            if left:
+                raise RuntimeError(f"{str(e).rstrip('.')}. {left}") from e
             raise
-        note = ""
         if out["status"] != "done":
-            # The tab is blocked and the script may still be reading its file, so nothing
-            # more is typed. Trying the rm anyway used to raise "tab is blocked" and throw
-            # away everything the script had printed.
-            note = (f"\n(the script was not interrupted and may still be running; {remote} "
-                    f"is still on the host. To stop it: claim_terminal('{s['id'][:8]}') if "
-                    "you no longer hold the tab, send_key('ctrl-c'), then rm that file)")
-        elif not await _remove(p, s, q, timeout):
-            note = f"\n(the script finished, but {remote} could not be removed)"
+            # The script may still be reading its file, and the tab is blocked. Trying the
+            # rm anyway used to raise "tab is blocked" and throw away the output.
+            note = ("\n(the script was not interrupted and may still be running. "
+                    + _leftover(s, [remote]) + ")")
+        else:
+            left = await _remove(p, s, [remote], timeout)
+            note = f"\n(the script finished. {left})" if left else ""
     return _fmt_result(s["name"], out, MAX_LINES) + note
 
 
@@ -1384,27 +1414,27 @@ async def claim_terminal(session: str) -> str:
     release_terminal, when this session's MCP process exits, or after 15 min with no
     input call. Prefer a tab of your own over one a human or another agent is using."""
     async with Page() as p:
-        s = await _resolve(p, session, strict=True)
+        s = await _resolve(p, session, strict=True, prefer_mine=False)
     with _claims_mutex():
         c = _read_claim(s["id"])
         if c and not _mine(c):
             raise RuntimeError(f"session {s['name']} is already claimed by {_describe(c)}")
         _write_claim(s["id"], c["since"] if c else None)
-    return f"[{s['name']}] claimed by this session ({OWNER['session']}, pid {OWNER['pid']})"
+    return f"[{s['name']} {s['id'][:8]}] claimed by this session ({OWNER['session']}, pid {OWNER['pid']})"
 
 
 @mcp.tool(annotations=CLAIM)
 async def release_terminal(session: str) -> str:
     """Release a tab this session claimed. Release when your work on the tab is done."""
     async with Page() as p:
-        s = await _resolve(p, session, strict=True)
+        s = await _resolve(p, session, strict=True, prefer_mine=False)
     with _claims_mutex():
         c = _read_claim(s["id"])
         if c and not _mine(c):
             raise RuntimeError(f"session {s['name']} is claimed by {_describe(c)}, not by "
                                "this session; only its owner can release it")
         _claim_path(s["id"]).unlink(missing_ok=True)
-    return f"[{s['name']}] released" if c else f"[{s['name']}] was not claimed"
+    return f"[{s['name']} {s['id'][:8]}] " + ("released" if c else "was not claimed")
 
 
 # Where this session's last read of each tab ended: the row, and the text that was on

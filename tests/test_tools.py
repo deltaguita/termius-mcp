@@ -119,6 +119,28 @@ def test_the_one_namesake_this_session_claimed_is_the_one_meant(monkeypatch, loc
         run(server.send_text("ls", "dsp 受眾包 server"))
 
 
+def test_claim_and_release_never_settle_for_the_namesake_already_held(monkeypatch, lockdir):
+    """Asked to take the OTHER one, re-claiming ours would send what follows to the wrong
+    host while reporting success."""
+    terms = _namesakes(monkeypatch)
+    server._write_claim(terms[2].id)
+    for call in (server.claim_terminal, server.release_terminal):
+        with pytest.raises(RuntimeError, match="2 open tabs match"):
+            run(call("dsp 受眾包 server"))
+    assert server._mine(server._read_claim(terms[2].id))
+    assert terms[0].id[:8] in run(server.claim_terminal(terms[0].id))
+
+
+def test_a_disconnected_namesake_is_not_preferred(monkeypatch, lockdir):
+    terms = _namesakes(monkeypatch)
+    server._write_claim(terms[2].id)
+    real = FakeBridge._sessions
+    monkeypatch.setattr(FakeBridge, "_sessions", lambda self: [
+        {**s, "connected": s["id"] != terms[2].id} for s in real(self)])
+    with pytest.raises(RuntimeError, match="2 open tabs match"):
+        run(server.run_command("uptime", "dsp 受眾包 server"))
+
+
 def test_a_missing_session_does_not_list_every_open_tab(monkeypatch, lockdir):
     _many_tabs(monkeypatch)
     with pytest.raises(RuntimeError, match="and 12 more") as e:
