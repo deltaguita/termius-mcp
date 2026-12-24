@@ -207,3 +207,19 @@ def test_list_hosts_still_filters(monkeypatch, lockdir):
     monkeypatch.setattr(server, "Page", lambda: b)
     assert "wca-3" in run(server.list_hosts("wca"))
     assert "ad-1" not in run(server.list_hosts("wca"))
+
+
+def test_list_hosts_prefers_what_a_probe_found_and_searches_tags_and_os(monkeypatch, lockdir):
+    host = {"label": "aud", "address": "10.0.0.7", "username": "u", "port": 22, "group": None,
+            "auth": "key", "jump_hosts": 0, "os": "linux", "tags": ["cookie-match"]}
+
+    class B(FakeBridge):
+        def _hosts(self):
+            return [host, {**host, "label": "plain", "os": None, "tags": []}]
+    monkeypatch.setattr(server, "Page", lambda: B([FakeTerm(LIVE)]))
+    assert "os=linux" in run(server.list_hosts("aud"))
+    server._remember_facts("aud", "10.0.0.7", {"os": "CentOS 6.10", "kernel": "2.6", "shell": "bash"})
+    out = run(server.list_hosts("COOKIE"))
+    assert "tags=cookie-match" in out and "os=CentOS 6.10; kernel=2.6; shell=bash" in out
+    assert "plain" not in out and "aud" in run(server.list_hosts("centos"))
+    assert "os=" not in run(server.list_hosts("plain"))

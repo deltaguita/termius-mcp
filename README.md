@@ -66,9 +66,9 @@ What that means in practice:
 |---|---|
 | Read | `list_hosts`, `list_keychain` (names only, whitelisted fields), `list_terminal_sessions`, `read_terminal` (screen, full scrollback, or only what is new since your last read) |
 | Execute | `run_command` types one command, waits for the prompt to return, and returns that command's output and its exit code (echo, prompt and the command text stripped) |
-| Several hosts at once | `run_on_host` connects, claims, runs and releases by itself, over one host or a list of them, with per-host output and exit code, and optional repeat sampling |
+| Several hosts at once | `run_on_host` connects, claims, runs and closes its tab by itself, over one host or a list of them, with per-host output and exit code, and optional repeat sampling |
 | Root | `sudo=true` on `run_command`, `run_on_host` and `run_script`: Termius types its own saved password for the host; this server neither reads nor returns it |
-| Files | `put_file` and `get_file` move a file without pasting it into a command line (base64 in chunks, md5 compared on both sides); `run_script` runs a multi-line script with no quoting to escape |
+| Files | `put_file` and `get_file` move a file without pasting it into a command line (base64 in chunks, md5 compared on both sides); `run_script` runs a multi-line script with no quoting to escape; `sftp_put` and `sftp_get` move bigger files over Termius' own SFTP |
 | Low-level input | `send_text` (no Enter), `send_key` (enter, ctrl-c, ctrl-u, arrows, ...) |
 | Connect | `connect_host` gives the calling session a tab for a **saved** host: it reuses a tab of that host that **this session's** earlier `connect_host` opened (and nobody else has claimed), and opens a new tab of the current window otherwise. Tabs a human or another session opened are never reused implicitly. The tab is claimed for the session, and a new one is probed for its OS, kernel, arch, shell and iproute2 version |
 | Diagnosing a failed connect | The tab's own text is classified: nothing answered, refused port, rejected credentials, host-key prompt waiting, name does not resolve. A tab that printed nothing is reported as packets dropped on the way out |
@@ -84,7 +84,7 @@ Not included: opening a local terminal or a new window, connecting to an address
 
 | Tool | Kind | Description |
 |---|---|---|
-| `list_hosts(query?)` | read | Saved hosts: label, `user@address:port`, group, auth type (`key`/`password`/`none`), jump-host count, and the OS Termius recorded if it has one. `query` filters by label, address or group |
+| `list_hosts(query?)` | read | Saved hosts: label, `user@address:port`, group, auth type (`key`/`password`/`none`), jump-host count, tags, and the OS a probe found or Termius recorded. `query` filters by label, address, group, tag or OS |
 | `list_keychain()` | read | Identities (only whether a password exists), SSH key names, hardware key names, known-host key types |
 | `list_terminal_sessions()` | read | Open tabs: id prefix, name, protocol, address, connection state, `active`, `background`, claim owner |
 | `read_terminal(session?, lines=40, scrollback=false, new_only=false)` | read | Last `lines` lines of the screen, the whole history (capped at 200 lines), or only what appeared since this session's previous read of that tab |
@@ -95,10 +95,12 @@ Not included: opening a local terminal or a new window, connecting to an address
 | `send_text(text, session)` | input | Type text without pressing Enter; rejects newlines |
 | `send_key(key, session)` | input | One control key from a fixed list |
 | `run_command(command, session, timeout=30, sudo=false)` | **execute** | One command (no newlines), `timeout` 1-600 s. Returns the output and `exit=N`; the command text is not echoed back. `sudo=true` runs it as root, with Termius typing its own saved password |
-| `run_on_host(hosts, command, timeout=60, sudo=false, repeat=1, interval=0, keep=false)` | **execute** | One command on one host or a list of up to 20, in a single call: connect (or reuse), claim, run, release. Per-host output and `exit=N`; a host that fails is reported and the rest still run. `repeat`/`interval` sample N times, round 1 across every host, then wait `interval` s. `keep=true` leaves the tabs claimed |
+| `run_on_host(hosts, command, timeout=60, sudo=false, repeat=1, interval=0, keep=false)` | **execute** | One command on one host or a list of up to 20, in a single call: connect (or reuse), claim, run, and close the tab it opened (a reused one is released). Per-host output and `exit=N`; a host that fails is reported and the rest still run. `repeat`/`interval` sample N times, round 1 across every host, then wait `interval` s. `keep=true` leaves the tabs open and claimed. With more than one result, each is also saved uncapped to `run-*.txt` in `TERMIUS_FILE_DIR` as its host finishes |
 | `run_script(script \| local_path, host \| session, args, interpreter, timeout=120, sudo=false, keep=false)` | **execute** | Uploads a multi-line script to a temp file, runs it, removes it, returns output and `exit=N`. A `#!` line is honoured, otherwise `sh`, or `interpreter` names one |
 | `put_file(remote_path, content \| local_path, host \| session, mode?, timeout=60, keep=false)` | **execute** | Writes a file on the host: base64'd here, typed in 1024-character chunks, decoded there, md5 compared on both sides. `mode` chmods it afterwards |
 | `get_file(remote_path, host \| session, max_bytes=65536, timeout=60, inline=false, keep=false)` | **execute** | Copies a file to this machine (`TERMIUS_FILE_DIR`, 0600) and returns its path, size and md5; `inline=true` also returns small text. Anything over `max_bytes` is refused |
+| `sftp_put(host, local_path, remote_path, mode?, overwrite=false, timeout=600)` | **execute** | Uploads a file of any size over Termius' SFTP screen, without a terminal tab. Written beside the target, size-checked, then renamed; an existing file is refused unless `overwrite=true`. Fills an empty pane and closes it again, or uses the one you have on that host. No sudo |
+| `sftp_get(host, remote_path, max_bytes=1 GiB, timeout=600)` | **execute** | Downloads a file the same way to `TERMIUS_FILE_DIR` (0600) and returns its path and size |
 
 `session` accepts an id prefix, a tab name (host label; `Local Terminal` for local tabs) or an
 address, case-insensitively. When several tabs match, reading and typing use the
@@ -268,8 +270,8 @@ host, identity, SSH key, hardware key and known-host records do not appear in an
    ```
 
    Auto-approve only the read tools. Leave `connect_host`, `close_terminal`, `claim_terminal`, `release_terminal`,
-   `send_text`, `send_key`, `run_command`, `run_on_host`, `run_script`, `put_file` and `get_file`
-   on manual approval so a human sees each command before it runs.
+   `send_text`, `send_key`, `run_command`, `run_on_host`, `run_script`, `put_file`, `get_file`,
+   `sftp_put` and `sftp_get` on manual approval so a human sees each command before it runs.
 
 3. Open the tabs you want the agent to use in Termius. Prefer a tab of its own over one you are typing in.
 
@@ -279,7 +281,7 @@ host, identity, SSH key, hardware key and known-host records do not appear in an
 |---|---|---|
 | `TERMIUS_CDP_PORT` | `9222` | Debug port |
 | `TERMIUS_LOCK_DIR` | `/tmp/termius-mcp-locks-<uid>` | Claim and lock files; keep it identical for all agent sessions. Refused if it is a symlink, belongs to another user, or others can write to it |
-| `TERMIUS_FILE_DIR` | `/tmp/termius-mcp-files-<uid>` | Where `get_file` writes downloads (created 0700, files 0600). Same ownership check as the lock directory |
+| `TERMIUS_FILE_DIR` | `/tmp/termius-mcp-files-<uid>` | Where `get_file` and `sftp_get` write downloads and `run_on_host` its `run-*.txt` results (created 0700, files 0600). Same ownership check as the lock directory |
 | `TERMIUS_LOCK_WAIT` | `5` | Seconds to wait for the per-tab call lock |
 | `TERMIUS_SETTLE` | `0.3` | Seconds the screen must stay unchanged before `run_command` types |
 | `TERMIUS_CLAIM_IDLE` | `900` | Seconds without an input call before a claim expires |
@@ -308,6 +310,7 @@ uv run --script tests/smoke_live.py "Local Terminal"
 | `tests/test_close.py` | `close_terminal`: lists without closing, closes only agent-opened idle tabs, and refuses human, claimed, busy, blocked, on-screen and same-named ones |
 | `tests/test_run_on_host.py` | One call covering several hosts in order and never in parallel, one host failing without stopping the rest, a blocked tab failing only its own host, tabs reused on a second round, `repeat`/`interval` rounds and their single sleep, `keep` leaving claims in place, a claim the caller already held not released, a host that refused sudo skipped for the remaining rounds |
 | `tests/test_files.py` | `put_file` / `get_file` / `run_script` against a tab whose commands really run through `/bin/sh`, exit-code suffix included: a payload with quotes, `$VAR`, backticks, CJK and emoji returned byte for byte, md5 compared on both sides with a `command -v md5sum` branch, a same-length corruption and a truncated download refused, a growing log still checksumming, destination and staging file created 0600 and an explicit `mode` still applied, nothing left in `/tmp` when an upload fails, a step with no exit code treated as a failure, newlines refused in every parameter |
+| `tests/test_sftp.py` | `sftp_put` / `sftp_get`: only a free pane is filled and closed again, a pane in use is never taken, host-key prompts, timeouts, and what a failure reports |
 | `tests/test_hygiene.py` | Markers written 0600 by an atomic write, markers of vanished tabs swept, a `.lock` someone still holds never deleted, a live session's claim never collected and a dead owner's still collected, nothing swept at all while a second Termius window hides part of the tab list, `claims.mutex` and `connect.lock` untouched |
 | `tests/test_loopback.py` | With a proxy configured for everything, neither the tab list nor the websocket reaches it |
 | `tests/test_packaging.py` | The script header, the package and the plugin agree on versions and dependencies |

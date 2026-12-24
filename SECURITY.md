@@ -25,7 +25,7 @@ This is a larger exposure than anything the agent itself can do.
 | A prompt this server did not create left waiting for the next command | PAM's own prompt or an OTP request is not answered and not left armed either: the line is interrupted and the call fails |
 | A command reported as finished while it still has the terminal | Finished means the exit-code marker came back; a prompt on screen is not proof. A command that does not finish blocks the tab, and every input tool refuses it until ctrl-c is seen to restore a clean prompt |
 | One host's password typed at another host's prompt | The bridge matches the saved host on `local_id` only, and refuses when that record has no password of its own |
-| Agent connects to a host of its own choosing | `connect_host` and `run_on_host` open connections, but only to hosts already saved in Termius, with Termius' own credentials; `TERMIUS_CONNECT_ALLOW` narrows that to a list you set |
+| Agent connects to a host of its own choosing | `connect_host`, `run_on_host`, `sftp_put`, `sftp_get` and the `host=` tools open connections, but only to hosts already saved in Termius, with Termius' own credentials; `TERMIUS_CONNECT_ALLOW` narrows that to a list you set |
 | Two agents typing into one tab at the same instant | Per-tab cross-process lock; second caller refused |
 | Another agent inserting a command between yours (`cd` then `rm`) | Exclusive claims; input refused unless the calling session owns the tab |
 | Typing into a program that is still running | `run_command` only sends when the cursor line is an empty prompt |
@@ -91,6 +91,12 @@ This is a larger exposure than anything the agent itself can do.
   typed there, and `run_script` names the file it left. `get_file` writes into `TERMIUS_FILE_DIR` (created 0700, files 0600) on this
   machine, where it stays until you delete it, under the remote file's own basename -- two hosts
   with a file of the same name overwrite each other there.
+- **SFTP moves files without showing them.** `sftp_put` can send any file this account can read to
+  any saved host, and `sftp_get` can fetch any file the login user can read; neither is limited by
+  path, only by `TERMIUS_CONNECT_ALLOW`. Keep both on manual approval. The contents do not pass
+  through the terminal or the conversation.
+- **Command output is saved.** `run_on_host` with more than one result keeps the command line and the
+  full output in `TERMIUS_FILE_DIR` (0600). They are removed after 7 days, at the next such call.
 - **Termius internals.** `bridge.js` depends on Termius' React and xterm structure; an update can
   break it. Breakage shows up as errors (`terminal not found`, `Termius state store not found`),
   not as typing into the wrong place, because input is addressed by session id and verified
