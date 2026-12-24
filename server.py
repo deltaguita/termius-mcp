@@ -259,15 +259,24 @@ async def _resolve(page: Page, session: str | None, strict: bool = False) -> dic
         hits = exact or [s for s in sessions if s["id"].lower().startswith(key)]
         if len(hits) == 1:
             return hits[0]
-        what = "matches several" if hits else "matches no"
+        if hits:
+            # Input only ever works on a tab this session has claimed, so when exactly one
+            # of the namesakes is ours there is nothing left to guess.
+            mine = [s for s in hits if _mine(_read_claim(s["id"]))]
+            if len(mine) == 1:
+                return mine[0]
+            # List the namesakes only. Naming every open tab here read as if they had all
+            # matched, and sent the caller looking for a fuzzy match that does not exist.
+            raise RuntimeError(f"{len(hits)} open tabs match {session!r}, so nothing was "
+                               "done. Pass one id instead: " + _tab_hint(hits))
         # An id that looks like a tab id but matches nothing is almost always a tab id
         # that has aged out: Termius mints a new one when it reconnects a host, and the
         # old one keeps looking plausible, so say it instead of leaving a lookup to it.
-        stale = (not hits and re.fullmatch(r"[0-9a-fA-F]{6,}(-[0-9a-fA-F-]*)?", session))
+        stale = (re.fullmatch(r"[0-9a-fA-F]{6,}(-[0-9a-fA-F-]*)?", session))
         hint = (" Tab ids change whenever Termius reconnects a host, so one from earlier "
                 "in the conversation goes stale; use a host NAME, or re-read the ids with "
                 "list_terminal_sessions." if stale else "")
-        raise RuntimeError(f"{session!r} {what} session.{hint} Open: " + _tab_hint(sessions))
+        raise RuntimeError(f"{session!r} matches no session.{hint} Open: " + _tab_hint(sessions))
     if len(sessions) == 1:
         return sessions[0]
     # Input tools must name the target: falling back to the active tab would send
@@ -276,7 +285,7 @@ async def _resolve(page: Page, session: str | None, strict: bool = False) -> dic
     if not strict and len(active) == 1:
         return active[0]
     raise RuntimeError("Several sessions are open; pass `session`: "
-                       + ", ".join(f"{s['name']} ({s['id'][:8]})" for s in sessions))
+                       + _tab_hint(sessions))
 
 
 # Fixed path, NOT tempfile.gettempdir(): KiroCrew gives every session its own
@@ -962,7 +971,7 @@ async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
     interval = max(0, min(int(interval), 300))
     cap = max(20, MAX_LINES // (len(names) * repeat))
 
-    blocks, ok, failed, claimed = [], 0, 0, {}
+    blocks, ok, failed, unfinished, claimed = [], 0, 0, 0, {}
     # A host that refused sudo is not asked again in a later round or a repeated name:
     # the password is already known to be wrong, and three tries lock the account.
     sudo_dead: dict[str, str] = {}
@@ -992,7 +1001,10 @@ async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
                     failed += 1
                     blocks.append(f"=== {tag} FAILED: {e}")
                     continue
-                ok += 1
+                if out["status"] == "done":
+                    ok += 1
+                else:
+                    unfinished += 1
                 blocks.append(f"=== {tag} [{s['id'][:8]}]" + _rc_bit(out) + "\n"
                               + (_cap(out["body"], cap) if out["body"] else "(no output)"))
     finally:
@@ -1002,6 +1014,8 @@ async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
                     if _mine(_read_claim(tid)):
                         _claim_path(tid).unlink(missing_ok=True)
     head = f"{len(names)} host(s), {ok} ok, {failed} failed"
+    if unfinished:
+        head += f", {unfinished} did not finish"
     if repeat > 1:
         head += f", {repeat} rounds {interval}s apart"
     head += "; tabs left claimed" if keep else "; tabs released (they stay open for reuse)"
@@ -1228,6 +1242,16 @@ async def get_file(remote_path: str, host: str | None = None, session: str | Non
     return head
 
 
+async def _remove(p: Page, s: dict, quoted: str, timeout: int) -> bool:
+    """Delete a temp file on the host. Never raises: a cleanup that fails must not
+    replace the result, or the error, it is cleaning up after."""
+    try:
+        out = await _exec(p, s, f"rm -f {quoted}", min(timeout, 30))
+    except Exception:
+        return False
+    return out["status"] == "done" and out["rc"] == 0
+
+
 @mcp.tool(annotations=EXEC)
 async def run_script(script: str | None = None, local_path: str | None = None,
                      host: str | None = None, session: str | None = None,
@@ -1239,7 +1263,9 @@ async def run_script(script: str | None = None, local_path: str | None = None,
     script's own text is not echoed back.
     `script` is the text (or `local_path` to read it here). A `#!` line is honoured;
     otherwise `sh` runs it, or pass `interpreter` (e.g. "python3", "bash").
-    `args` is appended to the command. `sudo=true` runs the script as root."""
+    `args` is appended to the command. `sudo=true` runs the script as root.
+    Not finished by `timeout`: it is left running, and what it printed so far comes back
+    with the path of the temp file that is still on the host."""
     if (script is None) == (local_path is None):
         raise ValueError("pass exactly one of script= or local_path=")
     _one_line(args, "args")
@@ -1266,11 +1292,24 @@ async def run_script(script: str | None = None, local_path: str | None = None,
                 await _step(p, s, f"chmod 700 {q}", timeout, "chmod")
             out = await _exec(p, s, f"{runner}{(' ' + args) if args else ''}",
                               timeout, sudo=sudo)
-        finally:
+        except BaseException as e:
             # Covers a failed upload too: the script is the caller's text, and leaving
             # it in /tmp on the host is exactly what this tool exists to avoid.
-            await _exec(p, s, f"rm -f {q}", min(timeout, 30))
-    return _fmt_result(s["name"], out, MAX_LINES)
+            if not await _remove(p, s, q, timeout) and isinstance(e, RuntimeError):
+                raise RuntimeError(f"{e} The script may still be on the host as "
+                                   f"{remote}.") from e
+            raise
+        note = ""
+        if out["status"] != "done":
+            # The tab is blocked and the script may still be reading its file, so nothing
+            # more is typed. Trying the rm anyway used to raise "tab is blocked" and throw
+            # away everything the script had printed.
+            note = (f"\n(the script was not interrupted and may still be running; {remote} "
+                    f"is still on the host. To stop it: claim_terminal('{s['id'][:8]}') if "
+                    "you no longer hold the tab, send_key('ctrl-c'), then rm that file)")
+        elif not await _remove(p, s, q, timeout):
+            note = f"\n(the script finished, but {remote} could not be removed)"
+    return _fmt_result(s["name"], out, MAX_LINES) + note
 
 
 @mcp.tool(annotations=READ)
@@ -1776,6 +1815,7 @@ async def run_command(command: str, session: str | None = None, timeout: int = 3
     interrupted rather than left hanging.
     Still running or waiting for input at `timeout`: returns what it has with a status.
     The tab must be claimed by this session first (claim_terminal / connect_host).
+    To name a host instead of a tab, use run_on_host: it connects and claims by itself.
     For a whole script or a file, use run_script / put_file instead of pasting one line."""
     if "\n" in command or "\r" in command:
         raise ValueError("one command per call (no newlines); use run_script for a script")

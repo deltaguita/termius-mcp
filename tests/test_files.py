@@ -463,3 +463,50 @@ def test_an_unclaimed_tab_is_refused(sh, tmp_path):
     with pytest.raises(RuntimeError, match="not claimed"):
         run(server.put_file(str(tmp_path / "f"), content="x", session=TAB))
     assert term(sh).ran == []
+
+
+def _unfinished_script(monkeypatch):
+    """The script line hangs; everything else really runs."""
+    real = server._run_one
+
+    async def one(p, s, typed, timeout, sudo_mark=None):
+        if typed.startswith("sh /tmp/.kc-"):
+            return {"status": "timeout", "rc": None, "body": ["step 1 done"]}
+        return await real(p, s, typed, timeout, sudo_mark)
+    monkeypatch.setattr(server, "_run_one", one)
+
+
+def test_a_script_that_times_out_returns_its_output_and_where_it_is(sh, monkeypatch):
+    """The cleanup rm hit the blocked tab and its error replaced everything printed."""
+    _unfinished_script(monkeypatch)
+    out = run(server.run_script(script="echo hi\n", session=TAB, timeout=5))
+    left = Path(re.search(r"/tmp/\.kc-\w+\.sh", out).group())
+    try:
+        assert "step 1 done" in out and "status=timeout" in out
+        assert "may still be running" in out and left.exists()
+        assert not any(c.startswith("rm -f") and str(left) in c for c in term(sh).ran)
+        assert server._dirty_reason(TAB)            # still blocked until ctrl-c
+    finally:
+        left.unlink(missing_ok=True)
+
+
+def test_a_cleanup_that_fails_does_not_hide_the_result(sh, monkeypatch):
+    async def cannot(*a):
+        return False
+    monkeypatch.setattr(server, "_remove", cannot)
+    out = run(server.run_script(script="echo hi\nexit 3\n", session=TAB, timeout=20))
+    left = re.search(r"/tmp/\.kc-\w+\.sh", out).group()
+    Path(left).unlink()
+    assert "exit=3" in out and "hi" in out and "could not be removed" in out
+
+
+def test_a_failed_run_keeps_its_own_error_when_cleanup_fails_too(sh, monkeypatch):
+    async def refused(*a, **k):
+        raise server.SudoRefused("sudo could not be authorised.")
+
+    async def cannot(*a):
+        return False
+    monkeypatch.setattr(server, "_put_bytes", refused)
+    monkeypatch.setattr(server, "_remove", cannot)
+    with pytest.raises(RuntimeError, match=r"could not be authorised.*still be on the host as /tmp/"):
+        run(server.run_script(script="echo hi\n", session=TAB, timeout=5))

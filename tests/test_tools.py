@@ -92,6 +92,40 @@ def test_ambiguous_or_unknown_session_is_rejected(bridge):
         run(server.read_terminal("nope"))
 
 
+def _namesakes(monkeypatch):
+    terms = [FakeTerm(f"{i:08x}-0000-0000-0000-000000000000", name=name, protocol="ssh",
+                      prompt="me@h $")
+             for i, name in enumerate(["dsp 受眾包 server", "adx", "dsp 受眾包 server"])]
+    monkeypatch.setattr(server, "Page", lambda: FakeBridge(terms))
+    return terms
+
+
+def test_an_ambiguous_name_lists_only_the_tabs_that_have_it(monkeypatch, lockdir):
+    terms = _namesakes(monkeypatch)
+    with pytest.raises(RuntimeError, match="2 open tabs match") as e:
+        run(server.run_command("uptime", "dsp 受眾包 server"))
+    assert "00000000" in str(e.value) and "00000002" in str(e.value)
+    assert "adx" not in str(e.value)
+    assert all(t.sent == [] for t in terms)
+
+
+def test_the_one_namesake_this_session_claimed_is_the_one_meant(monkeypatch, lockdir):
+    terms = _namesakes(monkeypatch)
+    server._write_claim(terms[2].id)
+    run(server.send_text("ls", "dsp 受眾包 server"))
+    assert terms[2].sent and terms[0].sent == []
+    server._write_claim(terms[0].id)               # both ours: a guess again
+    with pytest.raises(RuntimeError, match="2 open tabs match"):
+        run(server.send_text("ls", "dsp 受眾包 server"))
+
+
+def test_a_missing_session_does_not_list_every_open_tab(monkeypatch, lockdir):
+    _many_tabs(monkeypatch)
+    with pytest.raises(RuntimeError, match="and 12 more") as e:
+        run(server.send_text("ls"))
+    assert str(e.value).count("host-") == server.HINT_TABS
+
+
 def test_a_stale_tab_id_says_that_ids_change_on_reconnect(bridge):
     """A tab id from earlier in the conversation still looks valid after Termius
     reconnects the host, and 'matches no session' sends the caller looking for a bug."""
