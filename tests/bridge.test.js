@@ -36,17 +36,19 @@ function fakeTerminal(rows, cursorY = rows.length - 1, cursorX = 0) {
 }
 
 // ---- fake Termius renderer --------------------------------------------------
-function load({ terminals = {}, sessions = [], mounted = [], withPool = true, state = {}, hostsList = null, buttons = [] } = {}) {
+function load({ terminals = {}, sessions = [], mounted = [], withPool = true, state = {}, hostsList = null, buttons = [], tabs = [], workspaces = {}, strip = null } = {}) {
   const mediatorMap = new Map(
     Object.entries(terminals).map(([id, t]) => [id, { terminalApi: { id, terminal: t } }]));
-  const listFiber = hostsList ? { memoizedProps: null, stateNode: hostsList } : null;
+  const stripFiber = strip ? { memoizedProps: { tabs, onCloseTab: strip } } : null;
+  const listFiber = hostsList ? { memoizedProps: null, stateNode: hostsList, sibling: stripFiber } : stripFiber;
   const poolFiber = { memoizedProps: { singletons: { mediatorPool: { mediatorMap } } }, sibling: listFiber };
   const storeFiber = {
     memoizedProps: {
       store: {
         getState: () => ({
           entities: { hosts: [], visibleIdentities: [], sshKeys: [], hardwareKeys: [], knownHosts: [], ...state.entities },
-          terminal: { all: Object.fromEntries(sessions.map(s => [s.id, s])) },
+          terminal: { all: Object.fromEntries(sessions.map(s => [s.id, s])), tabs },
+          workspace: { all: workspaces },
         }),
       },
     },
@@ -325,6 +327,24 @@ test('answerHostKey with only the other prompt present answers just that one', (
   kc.answerHostKey('10.0.0.2', 'add');
   assert.deepEqual(a.pressed, []);
   assert.deepEqual(b.pressed, ['Add and continue']);
+});
+
+// ---- closeTab ------------------------------------------------------------------
+test('closeTab passes the tab id, not the session id, to the tab strip', () => {
+  const closed = [];
+  const kc = load({ tabs: [{ id: 'tab-1', terminalId: 'a' }, { id: 'tab-2', terminalId: 'b' }], strip: t => closed.push(t) });
+  assert.deepEqual(plain(kc.closeTab('b')), { id: 'b' });
+  assert.deepEqual(closed, ['tab-2']);
+});
+
+test('closeTab refuses an unknown session and one inside a split view', () => {
+  const closed = [];
+  const tabs = [{ id: 'tab-1', terminalId: 'a' }];
+  const kc = load({ tabs, strip: t => closed.push(t), workspaces: { w: { panes: ['tab-1', 'tab-9'] } } });
+  assert.throws(() => kc.closeTab('zzz'), /0 Termius tabs/);
+  assert.throws(() => kc.closeTab('a'), /split view/);
+  assert.throws(() => load({ tabs }).closeTab('a'), /tab strip not found/);
+  assert.deepEqual(closed, []);
 });
 
 // ---- typeHostPassword: types the secret, never returns it --------------------

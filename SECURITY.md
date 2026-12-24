@@ -33,6 +33,7 @@ This is a larger exposure than anything the agent itself can do.
 | Typing when part of the tab list is invisible (several windows) | Input and claims refused; reads warn that the view is partial |
 | Multi-line paste executing several commands | `send_text` and `run_command` reject newlines |
 | Another local account planting the lock or download directory in `/tmp` first | Both are refused if they are a symlink, belong to someone else, or others can write to them |
+| Closing a tab someone is using | `close_terminal` closes only tabs an agent opened, whose session is this one or has ended, and refuses claimed, busy, blocked and split-view tabs. It cannot see background jobs, or that a human took over an idle tab: check the list first |
 | Stale claim blocking a tab forever | Claim dies with its process, or after 15 idle minutes |
 | A crashed agent leaving a lock | Locks are `flock`s, released by the kernel when the process dies |
 | Unattended execution | Execute and input tools are not read-only; clients should require approval for them |

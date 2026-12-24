@@ -110,6 +110,9 @@ Tabs and claims
   session opened is never taken implicitly, and one claimed by another session is never
   taken at all. Hosts are worked one at a time, so a command cannot land in the wrong tab.
 - A claim ends with release_terminal, when this process exits, or after 15 idle minutes.
+- Tabs stay open until closed. When your work is done, close_terminal the ones you opened.
+  Called with no arguments it lists tabs left by sessions that have ended; close those only
+  after the human has seen the list and agreed.
 - Tab ids change when Termius reconnects a host; list_terminal_sessions re-reads them.
 
 Credentials and host keys
@@ -1033,7 +1036,9 @@ async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
         head += f", {unfinished} did not finish"
     if repeat > 1:
         head += f", {repeat} rounds {interval}s apart"
-    head += "; tabs left claimed" if keep else "; tabs released (they stay open for reuse)"
+    if claimed:
+        head += ("; tabs left claimed" if keep
+                 else "; tabs released (they stay open for reuse)")
     return head + "\n" + "\n".join(blocks)
 
 
@@ -1404,6 +1409,117 @@ async def list_terminal_sessions() -> str:
             cols.append("claimed by THIS session" if _mine(c) else f"claimed by {_describe(c)}")
         rows.append("\t".join(cols))
     return "\n".join(rows + ([warn] if warn else []))
+
+
+def _not_closable(s: dict) -> str | None:
+    """Why this tab must not be closed, judged without looking at its screen."""
+    o = _read_opened(s["id"])
+    if not o:
+        return "a human opened it"
+    own = o.get("token") == OWNER["token"]
+    if not own and _alive(int(o.get("pid", 0))):
+        return "the session that opened it is still running"
+    c = _read_claim(s["id"])
+    if c and not _mine(c):
+        return f"it is claimed by {_describe(c)}"
+    if s["active"] and not own:
+        return "it is the tab on screen"
+    if _dirty_reason(s["id"]):
+        return "its last command did not finish; claim it and send ctrl-c first"
+    return None
+
+
+async def _busy_tabs(p: Page, sessions: list[dict]) -> dict[str, str]:
+    """{tab id: why} for the connected tabs that are not sitting at an empty, unchanging
+    prompt. One SETTLE for all of them, so checking dozens of tabs stays quick."""
+    first, busy = {}, {}
+    todo = [s for s in sessions if s["connected"]]      # no shell left to interrupt
+    for s in todo:
+        try:
+            first[s["id"]] = await p.call("read", s["id"])
+        except RuntimeError as e:
+            busy[s["id"]] = f"its screen cannot be read ({e})"
+    if first:
+        await asyncio.sleep(SETTLE)
+    for tid, before in first.items():
+        try:
+            now = await p.call("read", tid)
+        except RuntimeError as e:
+            busy[tid] = f"its screen cannot be read ({e})"
+            continue
+        if not _at_prompt(now) or now["lines"] != before["lines"] \
+                or now["cursor_row"] != before["cursor_row"]:
+            busy[tid] = "something is running or typed in it"
+    return busy
+
+
+CLOSE_WAIT = 5
+
+
+async def _close_one(p: Page, ref: str) -> str:
+    s = await _resolve(p, ref, strict=True, prefer_mine=False)
+    tid = s["id"]
+    async with _tab_lock(s):                    # nobody can type while this is decided
+        with _claims_mutex():
+            why = _not_closable(s)
+        why = why or (await _busy_tabs(p, [s])).get(tid)
+        if why:
+            raise RuntimeError(f"{s['name']} ({tid[:8]}) was not closed: {why}")
+        await p.call("closeTab", tid)
+        deadline = asyncio.get_running_loop().time() + CLOSE_WAIT
+        while any(x["id"] == tid for x in await p.call("sessions")):
+            if asyncio.get_running_loop().time() >= deadline:
+                raise RuntimeError(f"{s['name']} ({tid[:8]}) is still open; Termius may be "
+                                   "asking the human to confirm")
+            await asyncio.sleep(0.1)
+        with _claims_mutex():
+            for path in (_claim_path(tid), _opened_path(tid), _dirty_path(tid)):
+                path.unlink(missing_ok=True)
+        _LAST_ROW.pop(tid, None)
+    return f"{s['name']} ({tid[:8]})"
+
+
+@mcp.tool(annotations=EXEC)
+async def close_terminal(sessions: list[str] | str | None = None) -> str:
+    """Close tabs that agents opened and are done with. Called with NO arguments it closes
+    nothing and lists the tabs that may be closed: show that list to the human and pass
+    back only the ids they agree to.
+    Refused for a tab a human opened, one whose opening session is still running, one
+    claimed by another session, or one with a command running or text typed. A job left
+    in the background (`&` without nohup) cannot be seen, and may end with its tab."""
+    refs = [sessions] if isinstance(sessions, str) else sessions
+    async with Page() as p:
+        if p.windows > 1:
+            raise RuntimeError(_window_warning(p) + " Nothing was closed.")
+        if refs is None:
+            ss = await p.call("sessions")
+            with _claims_mutex():
+                maybe = [s for s in ss if not _not_closable(s)]
+            busy = await _busy_tabs(p, maybe)
+            idle = [s for s in maybe if s["id"] not in busy]
+            rows = []
+            for s in idle:
+                o = _read_opened(s["id"]) or {}
+                rows.append("\t".join([
+                    s["id"][:8], s["name"], "connected" if s["connected"] else "DISCONNECTED",
+                    time.strftime("opened %Y-%m-%d %H:%M", time.localtime(o.get("at", 0))),
+                    "by THIS session" if o.get("token") == OWNER["token"]
+                    else "by a session that has ended"]))
+            head = (f"{len(idle)} of {len(ss)} tabs may be closed; nothing was closed."
+                    + (f" {len(busy)} more are busy." if busy else ""))
+            return "\n".join([head] + rows)
+        refs = [r.strip() for r in refs if r and r.strip()]
+        if not refs:
+            raise ValueError("sessions is empty; leave it out to list what may be closed")
+        closed, kept = [], []
+        for ref in dict.fromkeys(refs):
+            try:
+                closed.append(await _close_one(p, ref))
+            except RuntimeError as e:           # one tab must not stop the rest
+                kept.append(str(e))
+    if not closed:
+        raise RuntimeError("nothing was closed.\n" + "\n".join(kept))
+    return "\n".join([f"closed {len(closed)}: " + ", ".join(closed)] + kept)
 
 
 @mcp.tool(annotations=CLAIM)

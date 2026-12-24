@@ -25,10 +25,13 @@
 - A name shared by several tabs lists only those tabs, not every open one, and reading or typing
   resolves to the connected one this session has claimed when there is exactly one.
 - Leaving out `session` with many tabs open names at most 8 of them.
+- `run_on_host` no longer says tabs were released when it opened none.
 - `run_on_host` counts a host whose command did not finish as such, not as `ok`.
 - `get_file` creates its local copy as 0600 rather than tightening it after writing.
 
 ### Added
+- `close_terminal(sessions)`: closes tabs agents opened and are done with. Without arguments it only
+  lists them, including those left by sessions that have ended.
 - A Claude Code plugin, and a Python package so `uvx --from git+https://...` works without a clone.
 - CI on macOS: both test suites, then the built package is started and asked for its tools.
 - A Traditional Chinese README.

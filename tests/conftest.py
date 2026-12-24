@@ -217,6 +217,12 @@ class FakeBridge:
         self.terms[tid].input(data)
         return True
 
+    def _closeTab(self, tid):
+        self.closed = getattr(self, "closed", []) + [tid]
+        if not getattr(self, "close_ignored", False):
+            del self.terms[tid]
+        return {"id": tid}
+
     def _typeHostPassword(self, tid):
         """Stands in for the bridge: types the vault password inside the renderer and
         returns no secret. The password is a real string here, so a test can assert that
