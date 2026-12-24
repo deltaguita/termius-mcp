@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.0 - Unreleased
+## 0.5.0 - 2026-12-25
 
 ### Changed
 - **`run_on_host`, `run_script`, `put_file` and `get_file` close the tab they opened** when they are
