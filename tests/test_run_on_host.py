@@ -163,3 +163,13 @@ def test_a_refused_sudo_password_is_not_typed_again_in_a_later_round(rb):
     assert tab.renderer_typed == [rb.password]      # typed once, not once per round
     assert "FAILED" in out and "SKIPPED" in out
     assert "round 2/2 SKIPPED" in out
+
+
+def test_a_host_that_did_not_finish_is_not_counted_as_ok(monkeypatch, lockdir):
+    async def one(name, *a):
+        status = "timeout" if name == "slow" else "done"
+        return ({"status": status, "rc": None if name == "slow" else 0, "body": []},
+                {"id": "x" * 8})
+    monkeypatch.setattr(server, "_run_one_host", one)
+    head = run(server.run_on_host(["slow", "web-1"], "uptime", timeout=1)).splitlines()[0]
+    assert "1 ok, 0 failed, 1 did not finish" in head

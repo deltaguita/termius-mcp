@@ -86,7 +86,8 @@ This is a larger exposure than anything the agent itself can do.
   account may write, `put_file` may overwrite, and `run_script(sudo=true)` runs as root. Files are
   created under `umask 077` and a `mode` you ask for is applied after, so nothing is briefly
   world-readable; `run_script`'s temp file and the base64 staging file are removed even when the
-  upload fails. `get_file` writes into `TERMIUS_FILE_DIR` (created 0700, files 0600) on this
+  upload fails, but not when the tab is blocked by a command that did not finish: nothing more is
+  typed there, and `run_script` names the file it left. `get_file` writes into `TERMIUS_FILE_DIR` (created 0700, files 0600) on this
   machine, where it stays until you delete it, under the remote file's own basename -- two hosts
   with a file of the same name overwrite each other there.
 - **Termius internals.** `bridge.js` depends on Termius' React and xterm structure; an update can
