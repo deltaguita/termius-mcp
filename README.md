@@ -5,6 +5,9 @@ English · [繁體中文](README.zh-TW.md) · [简体中文](README.zh-CN.md)
 **Let your AI agent work on your servers through the Termius you already use.** No new SSH client and no
 credentials to hand over: the agent types into your Termius tabs, and you watch it happen.
 
+**And spend far fewer tokens doing it.** Your agent gets clean text instead of screenshots: a short command
+costs [73–99% fewer tokens](#built-to-save-tokens).
+
 Ask for things like:
 
 > Check disk usage on web-1, web-2 and db-1, and tell me which one is worst.
@@ -12,6 +15,25 @@ Ask for things like:
 > Restart nginx on web-1 with sudo, then confirm it came back up.
 >
 > Upload build.tar.gz to staging and run the deploy script.
+
+## Built to save tokens
+
+An agent working Termius by itself has to look at screenshots: Termius draws the terminal on a canvas, so
+the page holds 344,000 characters of HTML and **not one character of your command's output**. termius-mcp
+reads the terminal's own text and returns only the result.
+
+| Command | One screenshot | termius-mcp | Saved |
+|---|---|---|---|
+| `uptime` | 1,363–4,752 tokens | **55 tokens** | **96–99%** |
+| `systemctl status ssh` | 1,363–4,752 tokens | **277 tokens** | **80–94%** |
+| `df -h` | 1,363–4,752 tokens | **363 tokens** | **73–92%** |
+
+- **74% fewer characters.** Over five commands, re-reading the whole tab each time took 98,314 characters.
+  termius-mcp returned 25,225.
+- **Only what matters.** Color codes, repeated blank lines, the prompt and the echoed command are removed.
+- **Long output is capped.** At most 200 lines come back, start and end, with a note of how many were left out.
+
+Measured on a real host; [method and limits](docs/how-it-works.md#token-use).
 
 | | |
 |---|---|

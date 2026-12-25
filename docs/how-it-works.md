@@ -38,6 +38,38 @@ What that means in practice:
 - **Not a remote-shell tool.** It cannot dial an address of its own: it uses tabs you already
   logged in, and `connect_host` opens only hosts saved in Termius, with Termius' own credentials.
 
+## Token use
+
+The figures in the README were measured on 2026-12-25 with version 0.5.0, Termius in a 1299×800 window
+(41 terminal rows) and a Debian 13 host. Five commands ran one after another in a new tab.
+
+| Command | Lines returned | Characters returned | Tokens returned | Whole tab, characters |
+|---|---|---|---|---|
+| `uptime` | 1 | 92 | 55 | 1,048 |
+| `df -h` | 13 | 723 | 363 | 1,814 |
+| `systemctl status ssh --no-pager -n 0` | 11 | 527 | 277 | 2,423 |
+| `ls -la --color=always /etc` | 185 | 10,375 | 6,125 | 12,878 |
+| `journalctl -k -n 1000 --no-pager` | 200, capped | 13,508 | 7,849 | 80,151 |
+
+- **Tokens returned** were counted by Claude Opus 5.5.
+- **A screenshot** is calculated, not measured, from
+  [Anthropic's image formula](https://platform.claude.com/docs/en/build-with-claude/vision): 1,363 tokens
+  for the window at 1299×800, 4,752 at full Retina resolution. It counts one screenshot per command and
+  leaves out the clicks and typing around it.
+- **Whole tab** is the tab's full text after that command, so it includes the earlier ones. That is what an
+  agent pays if it re-reads the tab every time. Most of the 74% comes from the last command, where the cap
+  leaves lines out.
+- **The page itself** was 344,715 characters of HTML. Neither it, the visible page text nor the
+  accessibility tree contained the output.
+
+What the figures do not say:
+
+- **Long, dense output saves little.** 185 lines cost 6,125 tokens here and about 6,800 as five screenshots
+  at 1299×800. Filter on the host (`grep`, `tail`) to save more.
+- **The tool definitions cost tokens too:** about 6,500 with the server instructions, in a client that loads
+  them all at the start. A client that loads tools on demand pays for the ones it uses.
+- **Plain `ssh` is not the comparison.** An agent that can already run `ssh` in a shell gets similar text.
+
 ## Input safety model
 
 Input tools (`run_command`, `send_key`, `send_text`) pass these checks; any failure refuses the
