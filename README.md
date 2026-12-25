@@ -5,6 +5,9 @@ English · [繁體中文](README.zh-TW.md) · [简体中文](README.zh-CN.md)
 **Let your AI agent work on your servers through the Termius you already use.** No new SSH client and no
 credentials to hand over: the agent types into your Termius tabs, and you watch it happen.
 
+**And spend far fewer tokens doing it.** Your agent gets clean text instead of screenshots: a short command
+costs [73–99% fewer tokens](#built-to-save-tokens).
+
 Ask for things like:
 
 > Check disk usage on web-1, web-2 and db-1, and tell me which one is worst.
